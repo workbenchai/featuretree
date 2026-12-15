@@ -80,7 +80,26 @@ def ask_model(model, prompt, image_paths):
     r = json.load(urllib.request.urlopen(req, timeout=600))
     text = "".join(c.get("text", "") for item in r.get("output", [])
                    for c in item.get("content", []) if isinstance(c, dict))
+    return _strip_fences(text)
+
+
+def _strip_fences(text):
     return text.strip().removeprefix("```python").removeprefix("```").removesuffix("```").strip()
+
+
+def ask_cli(model, prompt, image_paths):
+    """The same question through the codex CLI (`codex exec`), using its own login instead of an
+    API key. Read-only sandbox and a reply-only prompt keep it a plain model call, not an agent run."""
+    out = tempfile.mktemp(suffix=".txt")
+    cmd = ["codex", "exec", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-o", out]
+    for p in image_paths:
+        cmd += ["-i", p]
+    cmd.append("-")                                       # the prompt rides stdin: a variadic -i eats a positional one
+    subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                   input=prompt + "\nDo not run any tools or commands; reply with only the code.")
+    text = open(out).read() if os.path.exists(out) else ""
+    os.path.exists(out) and os.unlink(out)
+    return _strip_fences(text)
 
 
 def run_code(code, timeout=180):
@@ -144,6 +163,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--skip-llm", action="store_true", help="featuretree side only (no API key needed)")
+    ap.add_argument("--cli", action="store_true", help="call the model through `codex exec` (its login) instead of the HTTP API")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     rows = []
@@ -155,9 +175,10 @@ def main():
         row = {"part": name, "extents_mm": [round(float(e), 2) for e in scan.extents]}
 
         ft_dir = os.path.join(a.out, "featuretree")
-        r = subprocess.run([sys.executable, os.path.join(FT, "scan_recover.py"), part,
-                            "--out", ft_dir, "--name", name], capture_output=True, text=True)
         cad_json = os.path.join(ft_dir, f"{name}_cad.json")
+        if not os.path.exists(cad_json):                 # an earlier run's answer is reused as-is
+            subprocess.run([sys.executable, os.path.join(FT, "scan_recover.py"), part,
+                            "--out", ft_dir, "--name", name], capture_output=True, text=True)
         ft = json.load(open(cad_json)) if os.path.exists(cad_json) else {"ok": False, "reason": "crashed"}
         if ft.get("ok"):
             cad = trimesh.load(os.path.join(ft_dir, ft["files"]["stl"]))
@@ -169,11 +190,14 @@ def main():
             rdir = os.path.join(a.out, f"renders_{name}")
             os.makedirs(rdir, exist_ok=True)
             views = renders(scan, rdir)
-            code = ask_model(a.model, PROMPT.format(ex=scan.extents, vol=abs(scan.volume)), views)
+            ask = ask_cli if a.cli else ask_model
+            code = ask(a.model, PROMPT.format(ex=scan.extents, vol=abs(scan.volume)), views)
             with open(os.path.join(a.out, f"{name}_{a.model}.py"), "w") as fh:
                 fh.write(code)
             stl, err = run_code(code)
             if stl:
+                kept = os.path.join(a.out, f"{name}_{a.model}.stl")
+                trimesh.load(stl).export(kept)           # keep the contender's solid for the record
                 row[a.model] = {"answered": True, **mesh_iou(scan, trimesh.load(stl))}
             else:
                 row[a.model] = {"answered": False, "reason": err}
