@@ -393,7 +393,10 @@ def _emit(spec):
                 while True:
                     try:
                         tool = extrude(region, amount=f["depth"], dir=nrm, taper=taper)
-                        part = (part + tool) if kind == "prism_pad" else _cut(part, tool)
+                        if kind == "prism_pad":
+                            part = tool if part is None else part + tool   # a pad may root the part
+                        else:
+                            part = _cut(part, tool)
                         break
                     except Exception:
                         if taper == 0.0:

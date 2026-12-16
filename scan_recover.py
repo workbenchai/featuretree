@@ -49,9 +49,58 @@ def _stand(mesh, M):
     return m
 
 
+def _prism(mesh, name, turned_reason):
+    """The prismatic path (prism_recognize): tried whenever the turned-part path refuses.
+    Returns a summary triple either way; summary["ok"] says whether it claimed a model."""
+    import prism_recognize
+    import sdf_recognize
+    notes = []
+    print("PROGRESS 30 75 60 Prismatic recognition (ray-marched occupancy)", flush=True)
+    try:
+        spec, oriented, cmp_, label, field = prism_recognize.recognise(mesh, name, notes)
+    except ValueError as e:
+        return {"ok": False, "name": name,
+                "reason": f"turned path: {turned_reason}; prismatic path: {e}"}, None, None
+    dev = sdf_recognize.deviation(oriented, spec)
+    method = "prismatic"
+    if dev["p90_mm"] > 0.5 and cmp_["iou_pct"] >= 85.0:
+        # the shell signature: the filled field agrees but recorded points sit deep inside
+        print("PROGRESS 70 80 40 Recovering the cavity from unexplained scan points", flush=True)
+        spec2, did = prism_recognize.cavity_recover(spec, oriented, *field, notes)
+        if did:
+            dev2 = sdf_recognize.deviation(oriented, spec2)
+            if dev2["p90_mm"] < dev["p90_mm"]:
+                spec, dev, method = spec2, dev2, "prismatic-shelled"
+    ok = dev["p90_mm"] <= 0.5 and not math.isnan(cmp_["dvol_pct"]) and (
+        cmp_["iou_pct"] >= 90.0 or method == "prismatic-shelled")
+    if not ok:
+        import re
+        reason = (f"prismatic tree built but it misses the scan: field IoU {cmp_['iou_pct']}% "
+                  f"(claim bar 90%), 90th-percentile deviation {dev['p90_mm']} mm (bar 0.5) "
+                  "— no model")
+        lv = re.search(r"(\d+) level\(s\)", " ".join(notes))
+        if lv and int(lv.group(1)) > 12:
+            reason += (f"; the cross-section varies continuously along the best axis "
+                       f"({lv.group(1)} levels) — a curved or moulded shell, outside the "
+                       "prism vocabulary")
+        return {"ok": False, "name": name, "axis": label,
+                "reason": reason, "notes": notes}, None, None
+    if method == "prismatic-shelled":
+        notes.append("verified by point deviation; field IoU is against the winding-filled "
+                     "scan, which a shelled part cannot match")
+    print("PROGRESS 75 90 30 Diffing the tree against the scan", flush=True)
+    prism_recognize.diff_notes(oriented, spec, notes)
+    return {"ok": True, "name": name, "axis": label, "method": method,
+            "features": len(spec["features"]), "notes": notes,
+            "iou_pct": cmp_["iou_pct"], "dvol_pct": cmp_["dvol_pct"],
+            "deviation_mm": {k: dev[k] for k in ("median_mm", "p90_mm", "p99_mm")}}, spec, oriented
+
+
 def recover(mesh_path, name=None):
     """(summary, spec, oriented_mesh): recognise `mesh_path` from its best orientation.
-    summary["ok"] is False — and spec is None — when no orientation yields a tree."""
+    The turned-part path runs first; when it refuses, the prismatic path (ray-marched
+    occupancy, prism_recognize) gets the part. summary["ok"] is False — and spec is None —
+    when neither path yields a tree it can defend."""
     import trimesh
 
     import mesh_compare
@@ -60,8 +109,10 @@ def recover(mesh_path, name=None):
     if isinstance(mesh, trimesh.Scene):
         mesh = mesh.dump(concatenate=True)
     parts = mesh.split(only_watertight=False)
-    if len(parts) > 1:                                   # scanner crumbs: keep the part
-        mesh = max(parts, key=lambda p: len(p.faces))
+    if len(parts) > 1:                                   # scanner crumbs: keep every real patch
+        biggest = max(len(p.faces) for p in parts)       # (a merged scan is SEVERAL patches —
+        keep = [p for p in parts if len(p.faces) >= 0.05 * biggest]
+        mesh = trimesh.util.concatenate(keep) if len(keep) > 1 else keep[0]
 
     print(f"PROGRESS 0 30 {max(8, len(mesh.faces) // 60000)} Finding the part's axis", flush=True)
     best = None                                          # (cover, label, measured, oriented mesh)
@@ -75,17 +126,13 @@ def recover(mesh_path, name=None):
         if best is None or cover > best[0]:
             best = (cover, label, meas, m)
     if best is None or not best[2]["levels"]:
-        return {"ok": False, "name": name,
-                "reason": "no orientation shows the part as steps along an axis: featuretree's "
-                          "scan recognizer only describes turned parts so far, and this is not one "
-                          "(or the scan is too open to slice)"}, None, None
+        return _prism(mesh, name, "no orientation shows the part as steps along an axis")
     cover, label, measured, oriented = best
     h = float(oriented.extents[2])
     print(f"axis: {label} ({cover:.1f} of {h:.1f} mm in readable levels)", flush=True)
     if cover < 0.5 * h:                                  # a tree of slivers is not a model of the part
-        return {"ok": False, "name": name, "axis": label,
-                "reason": f"only {cover:.1f} of the part's {h:.1f} mm reads as steps along an axis "
-                          "— too little to claim a model (not a turned part, or the scan is too open)"}, None, None
+        return _prism(mesh, name, f"only {cover:.1f} of the part's {h:.1f} mm reads as "
+                                  "steps along an axis")
 
     print(f"PROGRESS 30 60 20 Recognising the feature tree", flush=True)
     spec = notes = None
@@ -99,19 +146,17 @@ def recover(mesh_path, name=None):
         except ValueError as e:
             tried.append(f"{attempt}: {e}")
     if spec is None:
-        return {"ok": False, "name": name, "axis": label,
-                "reason": tried[-1].split(": ", 1)[1] if tried else "recognition refused",
-                "attempts": tried}, None, None
+        return _prism(mesh, name,
+                      tried[-1].split(": ", 1)[1] if tried else "recognition refused")
     spec["name"] = name
 
     print(f"PROGRESS 60 90 30 Rebuilding the solid and scoring it", flush=True)
     try:
         score = mesh_compare.compare(spec, oriented)
     except Exception as e:
-        return {"ok": False, "name": name, "axis": label,
-                "reason": f"the recognised tree does not rebuild into a valid solid ({type(e).__name__}): "
-                          "refusing rather than emitting broken CAD"}, None, None
-    summary = {"ok": True, "name": name, "axis": label,
+        return _prism(mesh, name, f"the turned tree does not rebuild into a valid solid "
+                                  f"({type(e).__name__})")
+    summary = {"ok": True, "name": name, "axis": label, "method": "turned",
                "features": len(spec["features"]), "notes": notes,
                "iou_pct": score["iou_pct"], "dvol_pct": score["dvol_pct"]}
     return summary, spec, oriented
