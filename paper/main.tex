@@ -806,16 +806,37 @@ remained correct while recovery silently did nothing for an entire class of
 parts --- the blind-step class of \S\ref{sec:mfinstseg}, whose layered
 candidates were precisely the ones needing recovery.
 
-Three tests now close this. The frame is measured, not assumed: candidate
-placements are compared by actual overlap volume, and if no placement meets
-the tree, recovery declines to run. A trial cut that leaves the tree with less
-material than the input holds is rejected --- cutting below the target is not
-progress. And a traced residual profile whose deduplicated vertices do not
-form a simple polygon is refused before it can build. The general lesson
-repeats \S\ref{sec:cancellation}'s: each stage of a recovery pipeline needs
-its own acceptance test, because a sound final gate converts upstream nonsense
-into silent no-ops rather than visible failures --- the output stays right
-while the capability quietly fails to exist.
+Four tests now close this, and getting them right took four tries whose wrong
+versions are worth recording. The frame is measured, not assumed --- but the
+first fix measured it with a Boolean intersection between the candidate
+placements and the input, which for the extrude path are \emph{near-coincident}
+solids: precisely the configuration \S\ref{sec:booleans} documents OpenCASCADE
+Booleans failing on, so both placements read as empty and recovery declined to
+run on parts it had been verifying. The shipped version classifies sampled
+points instead (what fraction of the placed tree the input covers), and
+prefers the as-recognised placement unless the alternative covers meaningfully
+more --- a coin-flip between two placements that both cover shifts every
+recovered feature by a hair and leaves tangent cuts. Second, the
+annihilation guard: its first version rejected any trial cut ending below the
+input's volume, which rejected CTC-01's \emph{legitimate} recovery (verified
+at 0.14\% below input); the bar is now catastrophe --- a cut removing over a
+tenth of the part --- not sign. Third, a traced residual profile whose
+deduplicated vertices do not form a simple polygon is refused before it can
+build; its first version demanded three distinct vertices, which refused every
+circular hole (a circle is exactly two bulged points). Fourth, a recovered pad
+can fuse by volume yet touch the body only along an edge, leaving open edges
+the closed-body gate of \S\ref{sec:system} refuses --- on CTC-01, five such
+pads bought 0.05\% of volume at the price of 42 open edges --- so the pad pass
+now runs the verifier's own mesh soundness check and drops a pass that breaks
+it. One capability fell out unplanned: with frames measured and profiles
+gated, the carve loop recovers a fillet along a straight edge exactly --- a
+constant round swept along a line is itself a prism --- and a test that had
+asserted fillets stay unrecovered now asserts the opposite. The general lesson
+repeats \S\ref{sec:cancellation}'s twice over: each stage of a recovery
+pipeline needs its own acceptance test, because a sound final gate converts
+upstream nonsense into silent no-ops rather than visible failures --- and the
+acceptance tests themselves need adversarial cases on both sides, because
+every one of the four began life refusing something legitimate.
 
 \section{Design intent, scored against the designer's own PMI}
 \label{sec:intent}
