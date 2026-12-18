@@ -1,0 +1,91 @@
+#!/bin/bash
+# aws_bench_job.sh — the on-box benchmark campaign. Runs as ec2-user via user-data wrapper.
+# SELF-TERMINATING: a boot-time failsafe shutdown is armed before any work starts, and the
+# instance launches with --instance-initiated-shutdown-behavior terminate.
+#
+# Campaign: CADBench STEP families (benchE, benchB, benchF, benchA; 3,000 parts each), the
+# Fusion 360 Gallery test split (1,725 designs), and the MFInstSeg test split re-measurement
+# (9,375 parts) under the fixed recogniser — all from ONE pinned code tarball, so every
+# number comes from one build. Results land in $RESULTS_S3 as one tarball per family.
+set -euo pipefail
+
+RESULTS_S3="${RESULTS_S3:?set RESULTS_S3, e.g. s3://bucket/prefix}"
+WORKERS_REC="${WORKERS_REC:-56}"
+WORKERS_SCORE="${WORKERS_SCORE:-24}"
+
+sudo shutdown -h +960                           # hard failsafe: box dies in 16 h no matter what
+trap 'aws s3 cp /tmp/job.log "$RESULTS_S3/job.log" || true; sudo shutdown -h now' EXIT
+exec > >(tee /tmp/job.log) 2>&1
+
+echo "== deps =="
+sudo dnf install -y -q python3.11 python3.11-pip git unzip libglvnd-opengl mesa-libGL || true
+python3.11 -m venv ~/ft-venv
+~/ft-venv/bin/pip install -q build123d trimesh numpy scipy shapely scikit-image libigl \
+    networkx rtree pyarrow pandas huggingface_hub
+python3.11 -m venv ~/score-venv
+~/score-venv/bin/pip install -q trimesh numpy scipy manifold3d open3d pymeshlab datasets \
+    pyarrow pandas tabulate cadquery pebble tqdm torch --index-url https://pypi.org/simple
+
+echo "== code =="   # featuretree tarball and CADBench repo are staged in S3 by the launcher
+aws s3 cp "$RESULTS_S3/stage/featuretree.tar.gz" /tmp/ && mkdir -p ~/featuretree && \
+    tar xzf /tmp/featuretree.tar.gz -C ~/featuretree
+aws s3 cp "$RESULTS_S3/stage/cadbench_repo.tar.gz" /tmp/ && mkdir -p ~/cadbench && \
+    tar xzf /tmp/cadbench_repo.tar.gz -C ~/cadbench
+
+echo "== data =="
+mkdir -p ~/data/cadbench ~/data/f360
+~/ft-venv/bin/python - <<'EOF'
+from huggingface_hub import snapshot_download
+snapshot_download('DeCoDELab/CADBench', repo_type='dataset', local_dir='/home/ec2-user/data/cadbench',
+                  allow_patterns=['data/bench1A-*', 'data/bench0-*', 'data/bench0F-*', 'data/bench1B-*'])
+EOF
+curl -sS -L -o /tmp/r101.zip \
+  "https://fusion-360-gallery-dataset.s3.us-west-2.amazonaws.com/reconstruction/r1.0.1/r1.0.1.zip"
+unzip -q /tmp/r101.zip -d ~/data/f360 && rm /tmp/r101.zip
+
+run_family () {  # name, shard-glob
+    local name="$1"; shift
+    echo "== recognize $name =="
+    ~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py "$@" \
+        --out ~/runs/"$name" --workers "$WORKERS_REC" --timeout 240
+    echo "== score $name =="
+    ~/score-venv/bin/python ~/featuretree/benchmarks/cadbench_score.py ~/runs/"$name" \
+        --cadbench-repo ~/cadbench --out ~/runs/"$name"/metrics.json || true
+    tar czf /tmp/"$name".tar.gz -C ~/runs "$name"/records.jsonl "$name"/metrics.json \
+        $(cd ~/runs && ls "$name"/gen/*.ir.json 2>/dev/null | head -0; echo "")
+    tar czf /tmp/"$name"_full.tar.gz -C ~/runs "$name" --exclude "$name/steps" --exclude "$name/gt"
+    aws s3 cp /tmp/"$name"_full.tar.gz "$RESULTS_S3/results/"
+    aws s3 cp ~/runs/"$name"/metrics.json "$RESULTS_S3/results/${name}_metrics.json" || true
+}
+
+run_family benchE ~/data/cadbench/data/bench1A-*.parquet
+run_family benchB ~/data/cadbench/data/bench0-*.parquet
+run_family benchF ~/data/cadbench/data/bench0F-*.parquet
+run_family benchA ~/data/cadbench/data/bench1B-*.parquet
+
+echo "== F360 test split =="
+~/ft-venv/bin/python - <<'EOF'
+import json
+tt = json.load(open('/home/ec2-user/data/f360/r1.0.1/train_test.json'))
+root = '/home/ec2-user/data/f360/r1.0.1/reconstruction'
+open('/home/ec2-user/f360_steps.txt', 'w').write(
+    '\n'.join(f'{root}/{i}.step' for i in tt['test']))
+EOF
+~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py \
+    --steps-list ~/f360_steps.txt --out ~/runs/f360 --workers "$WORKERS_REC" --timeout 240
+tar czf /tmp/f360_full.tar.gz -C ~/runs f360 --exclude f360/steps --exclude f360/gt
+aws s3 cp /tmp/f360_full.tar.gz "$RESULTS_S3/results/"
+
+echo "== MFInstSeg re-measurement (9,375 parts, fixed recogniser) =="
+aws s3 cp "$RESULTS_S3/stage/mfinstseg_steps.tgz" /tmp/ && mkdir -p ~/data/mfsteps && \
+    tar xzf /tmp/mfinstseg_steps.tgz -C ~/data/mfsteps && rm /tmp/mfinstseg_steps.tgz
+find ~/data/mfsteps -name "*.step" | sort > ~/mfinstseg_steps.txt
+wc -l ~/mfinstseg_steps.txt
+~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py \
+    --steps-list ~/mfinstseg_steps.txt --out ~/runs/mfinstseg --workers "$WORKERS_REC" --timeout 240
+tar czf /tmp/mfinstseg_full.tar.gz -C ~/runs mfinstseg --exclude mfinstseg/steps \
+    --exclude mfinstseg/gt --exclude mfinstseg/gen
+aws s3 cp /tmp/mfinstseg_full.tar.gz "$RESULTS_S3/results/"
+aws s3 cp ~/runs/mfinstseg/records.jsonl "$RESULTS_S3/results/mfinstseg_records.jsonl"
+
+echo "== campaign complete =="
