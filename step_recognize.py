@@ -220,6 +220,13 @@ def _component_prism(comp, name):
         polys = _face_polys(sec[0])
         if polys is None:
             return None
+        for w in polys:                             # a traced wire that doubles back (±0-width
+            if any(len(p) > 2 and abs(p[2]) > 1e-9 for p in w):
+                continue                            # arcs: a circle is TWO bulged points, valid
+            pts = [p[:2] for p in w]                # zigzag) builds a face whose extrusion can
+            seen = {tuple(round(c, 5) for c in p) for p in pts}
+            if len(seen) < len(pts) or len(seen) < 3:
+                return None                         # swallow the whole body; refuse it instead
         b3d_emit._polys_region(polys, Plane.XY)     # validate: raises on a degenerate profile
         # Round the cut OUTWARD at both ends. The lump ends on the part's own surface, and a depth
         # rounded to the nearest 0.1 um can stop short of it: FTC-07's four blind holes were cut
@@ -279,16 +286,48 @@ def _recover_multiaxis(spec, orig, axis, name):
     feats = list(spec["features"])
     counts = {"pockets": 0, "holes": 0, "pads": 0, "residual_lumps": 0}
 
-    # Work in the EMITTED base's own frame. The base sketch uses the aligned part's own X/Y
-    # coordinates and b3d_emit pads it deterministically +Z from z=0, so the two frames differ ONLY
-    # by the part's base height along Z. (This used to align bounding-box corners in X and Y too,
-    # which is right only when the base outline spans the part's full extent; FTC-07's rim lip
-    # overhangs its drafted walls by 3.18 mm, and every carved feature landed 3.18 mm off.)
+    # Work in the EMITTED base's own frame. The extrude path keeps the aligned part's own X/Y
+    # coordinates (frames differ only by base height along Z), but the layered path normalises
+    # its outline to the origin — so the right translation is NOT knowable here a priori.
+    # Guessing wrong turns the residual into two offset interpenetrating copies and every
+    # "recovered" cut into nonsense (the slant-family parts all came through layered). So try
+    # both translations and keep the one that actually overlaps the tree most. (Corner
+    # alignment alone is wrong when the outline overhangs, FTC-07; z-only alone is wrong for
+    # layered candidates; the overlap test picks per part.)
     part, _ = b3d_emit.emit(IR.part(name, *feats))
     pbb = part.bounding_box()
     aligned = _align_to_z(orig, axis)
     abb = aligned.bounding_box()
-    aligned0 = aligned.translate((0.0, 0.0, pbb.min.Z - abb.min.Z))
+    cands = [(0.0, 0.0, pbb.min.Z - abb.min.Z),
+             (pbb.min.X - abb.min.X, pbb.min.Y - abb.min.Y, pbb.min.Z - abb.min.Z)]
+    # Placement is judged by COVERAGE of the input by the tree, sampled, never by a
+    # Boolean intersection: on the z-only candidate the solids are near-coincident,
+    # exactly where OCC Booleans go degenerate (the Booleans section's lesson,
+    # relearned here). And coverage, not IoU: a pre-recovery base legitimately
+    # over-claims the whole machined interior (CTC-01), which halves IoU while
+    # being precisely the state recovery exists to fix; only a lateral offset —
+    # input material the tree does not even cover — means the frames do not meet.
+    import iou_check
+    import numpy as np
+    rng_pts = np.random.default_rng(0).uniform(
+        [abb.min.X, abb.min.Y, abb.min.Z], [abb.max.X, abb.max.Y, abb.max.Z], size=(4000, 3))
+    aligned0, best_cov = None, -1.0
+    for t in cands:
+        try:
+            al = aligned.translate(t)
+            pts = rng_pts + np.asarray(t, float)
+            ia = iou_check._inside(al, pts)
+            if int(ia.sum()) < 50:
+                continue
+            ip = iou_check._inside(part, pts)
+            cov = float((ia & ip).sum()) / float(ia.sum())
+        except Exception:
+            continue
+        if cov > best_cov:
+            aligned0, best_cov = al, cov
+    if aligned0 is None or best_cov < 0.5:
+        return spec, {"pockets": 0, "holes": 0, "pads": 0,
+                      "residual_lumps": -1}       # frames do not meet: recovery would be noise
     base_z0, top_z0 = pbb.min.Z, pbb.max.Z
 
     # (A) floor pockets — every significant intermediate perpendicular-to-axis planar face is a floor.
@@ -332,6 +371,11 @@ def _recover_multiaxis(spec, orig, axis, name):
             break                                        # a cut didn't build -> keep what we have
         if part2.volume >= part.volume - RECOVER_EPS:
             break                                        # no progress -> stop (rest is chamfers)
+        if part2.volume < 0.9 * aligned0.volume:
+            break        # annihilation guard: a trial that leaves less than 90% of the
+                         # input's volume is a bad profile eating the part, not carving
+                         # (legitimate recovery overcuts a little -- CTC-01 ends 0.14%
+                         # below its input -- so the bar is catastrophe, not sign)
         for pf in added:
             counts["holes" if _is_hole_prism(pf) else "pockets"] += 1
         feats, part = trial, part2
