@@ -160,15 +160,19 @@ def polygons_of(mask, origin, h):
         g = Polygon(list(p.exterior.coords), holes)
         if not g.is_valid:
             g = g.buffer(0)
-        g = g.simplify(0.6 * h)
+        g = g.simplify(0.2 * h)      # knock down staircase noise only: _wire's curve
+                                     # fitting needs the trace density arcs leave behind
         if g.geom_type == "Polygon" and g.area >= MIN_SPECK_MM2:
             out.append(g)
     return out
 
 
-def _wire(ring):
+def _wire(ring, h):
+    """A traced ring -> an IR wire of fitted lines and arcs (bulge), the designer's curves
+    rather than the grid's chords; falls back to the polyline when nothing fits."""
+    import profile_fit
     pts = list(ring.coords)[:-1]
-    return [[round(float(x), 4), round(float(y), 4), 0.0] for x, y in pts]
+    return profile_fit.fit_wire(pts, tol=max(0.8 * h, 0.02))
 
 
 # ---------- the tree ----------
@@ -211,11 +215,11 @@ def tree_prism(mesh, occ, origin, h, name, notes):
         for j, g in enumerate(regions):
             feats.append(IR.prism_pad(
                 f"lv{i + 1}r{j + 1}", (0, 0, round(za - sink, 4)), (0, 0, 1),
-                (1, 0, 0), round(zb - za + sink, 4), polys=[_wire(g.exterior)]))
+                (1, 0, 0), round(zb - za + sink, 4), polys=[_wire(g.exterior, h)]))
             for hole_k, ring in enumerate(g.interiors):
                 cuts.append(IR.prism_cut(
                     f"lv{i + 1}r{j + 1}h{hole_k + 1}", (0, 0, round(za - eps, 4)), (0, 0, 1),
-                    (1, 0, 0), round(zb - za + 2 * eps, 4), polys=[_wire(ring)]))
+                    (1, 0, 0), round(zb - za + 2 * eps, 4), polys=[_wire(ring, h)]))
         if i + 1 < len(lvls) and lvls[i + 1]["k0"] > lv["k1"] + 1:
             notes.append(f"scan blank z {zb - z0:.1f}..{(lvls[i + 1]['k0']) * h:.1f} mm: "
                          "left empty (no data, no claim)")
@@ -261,7 +265,7 @@ def cavity_recover(spec, mesh, occ, origin, h, notes):
     za = float(np.percentile(inside[keep][:, 2], 5))     # the cavity floor, from its points
     zb = float(origin[2] + occ.shape[2] * h)             # out through the open side
     cuts = [IR.prism_cut(f"cavity{j + 1}", (0, 0, round(za, 4)), (0, 0, 1), (1, 0, 0),
-                         round(zb - za, 4), polys=[_wire(g.exterior)])
+                         round(zb - za, 4), polys=[_wire(g.exterior, h)])
             for j, g in enumerate(sorted(regions, key=lambda g: -g.area))]
     notes.append(f"shelled part: {len(cuts)} cavity cut(s) recovered from {len(inside)} scan "
                  f"points the solid could not explain, floor at z {za - origin[2]:.2f} mm")

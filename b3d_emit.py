@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ir as IR  # noqa: E402
 
 from build123d import (Align, Axis, BuildLine, BuildSketch, Circle, Cylinder, GeomType, Line,
-                       Plane, Polygon, Pos, Rectangle, Rot, SagittaArc, Vertex, chamfer, export_stl,
+                       Plane, Polygon, Pos, Rectangle, Rot, SagittaArc, ThreePointArc, Vertex, chamfer, export_stl,
                        extrude, fillet, make_face, revolve)
 try:
     from OCP.TopTools import TopTools_ListOfShape
@@ -59,8 +59,14 @@ def _poly_face(poly, plane_obj):
                 if abs(b) < 1e-4:
                     Line(p1, p2)
                 else:
+                    # via the explicit sagitta midpoint, not SagittaArc: build123d's
+                    # SagittaArc degenerates past a half circle (|bulge| > 1), a sweep
+                    # scan traces (a slot cap seen slightly over-round) produce routinely
                     chord = math.dist(p1, p2)
-                    SagittaArc(p1, p2, b * chord / 2.0)
+                    sag = b * chord / 2.0
+                    mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
+                    ux, uy = (p2[0] - p1[0]) / chord, (p2[1] - p1[1]) / chord
+                    ThreePointArc(p1, (mx - sag * uy, my + sag * ux), p2)
         make_face()
     return plane_obj * sk.sketch
 
