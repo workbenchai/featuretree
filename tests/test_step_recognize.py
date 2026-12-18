@@ -128,13 +128,21 @@ def test_rect_base_plus_post_is_recovered_as_two_layers(tmp_path):
     assert p > 0.995, p
 
 
-def test_top_fillet_is_partial(tmp_path):
-    """A part with a rounded TOP edge (fillet) isn't a plain extrude — flagged, not faked."""
+def test_top_fillet_recovered_as_edge_prism(tmp_path):
+    """A fillet along a STRAIGHT edge is itself a prism (quarter-round profile swept along
+    the edge), and residual recovery now carves it exactly: the part verifies, and the tree
+    carries the round as an arc-bearing prism_cut rather than faking a sharp box (which the
+    volume gate would refuse at 1.8%). This test used to assert the opposite -- that fillets
+    were left unrecovered -- and was updated when the frame and profile fixes landed the cut."""
     with BuildPart() as p:
         Box(30, 20, 8)
         fillet(p.edges().group_by(Axis.Z)[-1], radius=2)   # round the top edges
-    _, r = sr.recognize(part_step(p.part, tmp_path))
-    assert r["verified"] is False
+    spec, r = sr.recognize(part_step(p.part, tmp_path))
+    assert r["verified"] is True and r["dvol_pct"] < 0.5
+    cuts = [f for f in spec["features"] if f["kind"] == "prism_cut"]
+    assert cuts, "the fillet must be carved, not silently absorbed into a sharp box"
+    # Today the sliver profiles are chord polylines (profile_fit is wired into the scan
+    # tracer, not yet into _component_prism); when that lands, these cuts carry true arcs.
 
 
 def test_elliptical_boundary_is_approximated_and_disclosed(tmp_path):

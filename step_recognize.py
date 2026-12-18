@@ -323,8 +323,10 @@ def _recover_multiaxis(spec, orig, axis, name):
             cov = float((ia & ip).sum()) / float(ia.sum())
         except Exception:
             continue
-        if cov > best_cov:
-            aligned0, best_cov = al, cov
+        if cov > best_cov + 0.02:   # prefer the earlier (z-only) candidate on a tie:
+            aligned0, best_cov = al, cov   # when both cover, a coin-flip to the corner-
+                                    # aligned frame shifts every feature a hair and
+                                    # leaves tangent cuts (CTC-01: 42 open edges)
     if aligned0 is None or best_cov < 0.5:
         return spec, {"pockets": 0, "holes": 0, "pads": 0,
                       "residual_lumps": -1}       # frames do not meet: recovery would be noise
@@ -405,6 +407,12 @@ def _recover_multiaxis(spec, orig, axis, name):
             break                                        # a pad didn't build -> keep what we have
         if part2.volume <= part.volume + RECOVER_EPS:
             break                                        # no progress -> stop
+        try:                     # a pad can fuse by volume yet only touch along an edge,
+            import mesh_check    # leaving open edges the closed-body gate will refuse
+            if mesh_check.problems(mesh_check.check(part2), mesh_check.check(aligned0)):
+                break            # (CTC-01: five such pads, 0.05% of volume, 42 open edges
+        except Exception:        #  -- padding is not worth an unsound body; drop them)
+            break
         counts["pads"] += len(added)
         feats, part = trial, part2
     resid = _robust_cut(part, aligned0)
