@@ -9,7 +9,7 @@
 % that verification-gated feature recovery is anticipated by Gupta & Nau (1995),
 % ships in SolidWorks FeatureWorks (~1998) and PTC Creo (~2007), and is
 % disclosed in expired patents from 2000. The contribution claimed here is
-% availability, an honest evaluation, and a negative result. Do not reintroduce
+% availability, a measured evaluation, and a negative result. Do not reintroduce
 % novelty language.
 % ============================================================================
 \documentclass[11pt]{article}
@@ -38,11 +38,11 @@
 \newcommand{\REFUSED}{\textsc{refused}}
 
 \title{\textbf{\code{featuretree}: Verified Recovery of Editable CAD\\
-Feature Trees from STEP, for Open CAD Systems}}
+Feature Trees from STEP Files and 3D Scans}}
 \author{Dan Newcome\\[2pt]
-  \small punkfab\\
-  \small\url{https://github.com/punkfab/featuretree}}
-\date{September 2026}
+  \small Workbench\\
+  \small\url{https://myworkbench.ai}}
+\date{December 2026 \,\textperiodcentered\, preprint v0.3.0-draft}
 
 \begin{document}
 \maketitle
@@ -52,28 +52,40 @@ Importing a STEP file into a parametric CAD system yields a single frozen solid:
 the design history is gone, and no pad depth or hole diameter can be edited.
 Recovering that history is a well-studied problem --- the acceptance criterion
 we use was stated as a definition by \citet{TODO-gupta-nau} in 1995, and
-commercial implementations have shipped since roughly 1998. It is nonetheless
-absent from every open-source CAD system and from every callable library we
-could find: the capability exists only inside proprietary seats costing
-thousands of dollars per year, with no API. We describe \code{featuretree}, an
-MIT-licensed, training-free recogniser that recovers an editable feature tree
-from an exact B-rep, gates every recovery by re-executing the tree and comparing
-the result against the input, and emits into FreeCAD and Onshape --- two systems
-with no import-time feature recognition at all. On the eleven-part NIST MBE PMI
-conformance corpus it returns an editable tree for all eleven parts, \VERIFIED{}
-for 3 and \PARTIAL{} for 8, with \emph{no incorrect tree accepted}; recovered
-geometry overlaps its input by \SI{97.6}{\percent} IoU on average and by at least
-\SI{93.5}{\percent} on every part, measured without Boolean operations. We also
-report a negative result about our own acceptance criterion: a volume-and-extent
-comparison lets over-cut and uncut material cancel, and when a layered 2.5D
-recogniser multiplied the candidates it \emph{accepted} two parts that overlap
-their inputs by only \SI{95.0}{\percent} and \SI{93.7}{\percent}. The shipped
-gate now also requires a Boolean-free two-sided IoU of \SI{99.5}{\percent}.
-Finally we infer design intent --- holes, patterns, units and standard sizes ---
-and score it against the designer's own semantic PMI across all eleven parts: 97
-of 196 dimensioned holes recovered, 68 of 74 inferred nominal sizes and 9 of 11
-unit systems correct. We claim no methodological novelty; we claim an available,
-honest implementation and a measured account of where it fails.
+commercial implementations have shipped since roughly 1998. It remains absent
+from every open-source CAD system and from every callable library we could
+find. We describe \code{featuretree}, a training-free recogniser that recovers
+an editable feature tree from an exact B-rep or from a 3D scan, gates every
+recovery by re-executing the tree and comparing the result against the input,
+and emits natively into FreeCAD, Onshape, Fusion~360 and \code{build123d} from
+one neutral intermediate representation. When no candidate passes its gates it
+refuses, stating what it could not describe and by how much the best candidate
+missed, rather than returning a guess. This paper extends our earlier report
+(NIST MBE PMI corpus: a tree for all eleven parts, no incorrect acceptances)
+with evaluation at scale and across benchmarks. On the 9{,}375-part MFInstSeg
+test split~\citep{wu2024aagnet}, 24.5\% of parts rebuild exactly through a
+four-test gate, 98.1\% rebuild within 5\% of volume, and 99.8\% of parts
+process without a crash; because every miss is attributed to the gate it
+failed, correlating failures with the dataset's feature labels located a
+single weak feature class (blind steps), whose diagnosis --- recovery could
+remove material but never restore it --- yielded a symmetric residual-recovery
+pass that took the twenty worst such parts from 0/20 to 13/20 exactly
+rebuilt. On the CADBench extrude family~\citep{doris2026cadbench}, scored by
+the benchmark's own published code with failures counted as zero, the first
+1{,}000 parts reach a median aligned IoU of 0.995 against 0.859 for the best
+system in the benchmark's own evaluation, with the caveats stated (featuretree
+reads the shipped STEP where learned systems read meshes, and the extrude
+family is its home vocabulary). A case study on four structured-light scans of
+real parts recovers a 104-feature turned part at 94.8\% overlap and a
+prismatic hub at 95.6\%, refuses the two parts outside its vocabulary naming
+the class each needs, and contrasts this with a frontier generative model that
+answers on all four --- plausibly in silhouette, with volumes 11--18$\times$
+actual on three. We further report two negative results about acceptance
+criteria: volume-and-extent comparison admits cancellation between over-cut
+and uncut material, and residual-based recovery silently produces nonsense
+when the candidate tree's frame is assumed rather than measured. We claim no
+methodological novelty; we claim a callable implementation, an evaluation with
+an explicit verdict for every part, and a measured account of where it fails.
 \end{abstract}
 
 \section{Introduction}
@@ -114,30 +126,40 @@ This paper is a response to that gap, not to a gap in the methods literature.
 
 \paragraph{Contributions.}
 \begin{enumerate}
-\item \textbf{An open implementation (\S\ref{sec:system}).} A training-free,
-  MIT-licensed recogniser from exact B-rep to an editable feature tree, emitted
-  natively into FreeCAD PartDesign and Onshape, and to a \code{build123d} solid,
-  from one neutral intermediate representation. It is a library, not a GUI
-  feature.
-\item \textbf{An evaluation with an explicit verdict per part
-  (\S\ref{sec:results}).} On the NIST MBE PMI conformance corpus we report
-  \VERIFIED{}/\PARTIAL{}/\REFUSED{} per part, with reconstruction IoU for
-  \emph{every} part, measured under exact registration rather than bounded, so
-  the ones that failed say how much of the part came back. We are not aware of another AFR evaluation that
-  reports a refusal class alongside a success rate, or that quantifies how wrong
-  its failures are.
-\item \textbf{A negative result about the acceptance criterion
-  (\S\ref{sec:cancellation}).} Over-cut and uncut material enter a volume
-  difference with opposite signs. We measure the resulting cancellation, observe
-  it producing two false accepts once a stronger recogniser offered more
-  candidates, and ship the two-sided test that removes them.
+\item \textbf{A callable implementation (\S\ref{sec:system}).} A training-free
+  recogniser from exact B-rep --- and now from a scanned mesh
+  (\S\ref{sec:scanpath}) --- to an editable feature tree, emitted natively into
+  FreeCAD PartDesign, Onshape, Fusion~360 and \code{build123d} from one neutral
+  intermediate representation. It is a library, not a GUI feature.
+\item \textbf{An evaluation with an explicit verdict per part, now at scale
+  (\S\ref{sec:results}--\S\ref{sec:scans}).} Beyond the eleven-part NIST corpus
+  of our earlier report, we evaluate on the 9{,}375-part MFInstSeg test split
+  with per-part verdicts and attributed failures, enter the CADBench benchmark
+  under its own published scoring code, and report a four-part case study on
+  real structured-light scans. We are not aware of another AFR evaluation that
+  reports a refusal class alongside a success rate, or that quantifies how
+  wrong its failures are.
+\item \textbf{A failure-attribution loop that improves the vocabulary
+  (\S\ref{sec:mfinstseg}).} Because every miss names the gate it failed,
+  failures can be correlated against labelled feature classes; on MFInstSeg
+  this isolated one weak class (blind steps), produced a geometric diagnosis
+  (material the tree could never restore), and the resulting symmetric
+  residual-recovery pass turned the twenty worst such parts from 0/20 to 13/20
+  exactly rebuilt --- benchmark, attribution, root cause and fix in one loop.
+\item \textbf{Two negative results about acceptance and recovery
+  (\S\ref{sec:cancellation}, \S\ref{sec:framebug}).} Over-cut and uncut
+  material cancel inside a volume difference, which produced two false accepts
+  once a stronger recogniser offered more candidates; and residual-based
+  recovery silently produces nonsense --- up to cutting a part to nothing while
+  registering as progress --- when the emitted tree's frame is assumed instead
+  of measured. Both ship with the tests that remove them.
 \end{enumerate}
 
 \paragraph{What this paper does not claim.} It does not claim novelty for
 verification-gated recovery, for neutral feature representations, for
 multi-target emission, or for round-tripping GUI edits. Each is anticipated;
-\S\ref{sec:related} says by whom. The claim is availability, measurement, and
-honesty about failure.
+\S\ref{sec:related} says by whom. The claim is a callable implementation,
+measurement, and a plainly stated account of failure.
 
 \section{Related work, and what it anticipates}
 \label{sec:related}
@@ -171,12 +193,28 @@ references as ``queries that select elements from the constructed geometry'',
 exactly the alternative to stored kernel identifiers that we adopt, with
 correctness criteria we do not attempt.
 
+\paragraph{Learned CAD reconstruction, and its benchmarks.} A parallel
+literature trains models to emit CAD programs from geometry.
+\citet{TODO-willis-fusion} pose reconstruction of sketch-and-extrude sequences
+and accept at IoU${}=1$, reporting 67.5\% with a neurally guided search over up
+to 100 attempts per design. \citet{doris2026cadbench} benchmark eleven systems
+--- supervised models such as CAD-Recode and Cadrille, agentic pipelines such
+as CADFit, and general vision--language models --- on six part families with a
+shared geometric scorer (voxel and surface IoU, chamfer distance, failures
+scored as zero). \citet{wu2024aagnet} introduce the MFInstSeg dataset of
+62{,}495 labelled parts for machining-feature segmentation; segmentation
+accuracy on such datasets measures per-face labels, not whether a recovered
+program rebuilds the part, and the two should not be compared directly. We use
+both benchmarks as sources of parts and, for CADBench, of directly comparable
+scores under its own code (\S\ref{sec:cadbench}).
+
 \paragraph{What we did not find.} We searched for, and did not find: any
 open-source B-rep-to-feature-tree recogniser; any AFR evaluation reporting a
-graded verdict with a measured geometric residual per part; and any published
-analysis of why the standardised AP242 construction-history route was not
-adopted. Absence in one search is weak evidence, and we report these as unfound
-rather than as nonexistent.
+graded verdict with a measured geometric residual per part; any published
+full-rebuild (program-recovery) success rate over a labelled corpus the size
+of MFInstSeg; and any published analysis of why the standardised AP242
+construction-history route was not adopted. Absence in one search is weak
+evidence, and we report these as unfound rather than as nonexistent.
 
 \section{System}
 \label{sec:system}
@@ -247,6 +285,21 @@ axis is rotated onto $+Z$ and an extrude is built from $z=0$. The recogniser
 reports that transform, so a recovered tree can be placed back onto its input
 exactly, with no orientation search.
 
+\paragraph{Symmetric residual recovery.} The carving loop above removes
+material the candidate tree over-claims. Its mirror image --- material the
+input holds and the tree does not --- arises whenever level formation folds a
+step's remaining ledge, a web or a boss into a neighbouring layer, and no cut
+can ever restore it. A second pass therefore diffs in both directions: each
+component of $S \setminus E(T)$ that passes the same single-clean-profile test
+as a cut becomes a \code{prism\_pad}, trial-fused (a pad that will not fuse
+fails the trial emit and is dropped), and the verification gates judge the
+result. Both passes depend on diffing $E(T)$ against $S$ in a shared frame,
+and \S\ref{sec:framebug} reports what happened when that frame was assumed
+rather than measured: the overlap between candidate placements is now computed
+and the placement that actually meets the tree is used, a trial cut that
+removes more material than the input lacks is rejected, and a traced residual
+profile that doubles back on itself is refused before it can build.
+
 \paragraph{The gate.} Let $S$ be the input solid, $T$ a candidate tree and
 $E(T)$ its re-execution. We accept when the volume difference
 ($\le\SI{0.5}{\percent}$) and a rotation-tolerant bounding-box comparison
@@ -259,6 +312,64 @@ best. When no axis yields a recognisable
 extrude or body of revolution, the recogniser \REFUSED{}s outright rather than
 returning a best guess. Section~\ref{sec:cancellation} shows why the first two
 tests alone are weaker than they look, and what that cost.
+
+\subsection{Scans: prismatic recognition on an occupancy field}
+\label{sec:scanpath}
+
+A structured-light scan is not an exact B-rep: it is an open triangle shell
+with holes, noise, and no inside. The planar-section machinery above returns
+nothing on such input --- a section through an open shell yields no closed
+region --- so the scan path replaces sections with a \emph{field}. A
+winding-number signed distance~\citep{barill2018winding} is evaluated on a
+regular grid (cells sized to the scan's resolution), giving an occupancy
+volume that is robust to the holes a real scanner leaves. All recognition then
+happens in that field.
+
+\paragraph{Axes, levels, and similarity.} Candidate axes come from
+area-weighted face-normal clusters and from principal components, ranked by
+\emph{prismaticity} --- the area fraction of faces parallel or perpendicular
+to the axis. (An earlier version took each cluster's quantised bin centre as
+the axis; a 5$^\circ$ quantisation error cost ten IoU points on a real part,
+and the area-weighted mean within the bin removed it.) Along each candidate
+axis, per-slice occupancy masks are compared by 2D IoU; runs of similar slices
+form \emph{levels}, slivers merge into neighbours, level boundaries are
+refined by reassigning transition slices to the more similar neighbour, and
+each level's top and bottom faces are placed at sub-slice precision by
+interpolating where the occupancy count crosses between adjacent levels. Each
+level's regions become pads, holes become cuts, and axes are arbitrated not by
+heuristic score but by a 3D field IoU between the input occupancy and the
+occupancy of the re-executed tree --- the same verifier-selects-winner rule as
+the B-rep path.
+
+\paragraph{The scan gate needs a second test.} Field IoU alone is unsafe on an
+open shell: the winding-number fill cannot see into a cavity whose opening the
+scanner never entered, so a \emph{filled solid} overlaps the field of a hollow
+part almost perfectly. The gate therefore also requires a one-sided deviation
+test --- the 90th percentile of distances from recorded scan points to the
+rebuilt surface, $\le\SI{0.5}{\milli\metre}$ --- which measures only where the
+scanner actually recorded surface and is indifferent to the unseen interior.
+Section~\ref{sec:scans} shows this test refusing a domed shell whose field IoU
+was 92\%, which is precisely the silently-wrong-solid failure mode a
+generative baseline shipped on three of four parts.
+
+\paragraph{Diffing drives recovery here too.} Scan points that lie more than a
+few cells \emph{inside} the rebuilt solid are unexplained interior surface ---
+a cavity the tree missed. Their projection along the axis forms a mask that
+becomes a cut from the cavity floor out through the open side, after which the
+deviation test re-judges. Residual field components that remain are reported,
+signed, as candidate features the vocabulary does not yet hold.
+
+\paragraph{Profiles become lines and arcs.} A traced occupancy contour is
+hundreds of chord points; the designer drew six lines and a bore. Fitted
+curves must earn their place: the ring is split at detected corners, each span
+is fitted as a line or a circular arc (an arc is accepted only when it fits
+clearly better than the line), adjacent spans that refit as one merge, and the
+result is accepted only if it stays within tolerance of \emph{every} traced
+point, forms a simple polygon, and actually builds through the emitter's own
+face constructor --- otherwise the polyline ships instead. On the scanned hub
+of \S\ref{sec:scans} this turns a $\sim$100-point ring into one circle and a
+103-point ring into 13 segments including the hex flats, at unchanged field
+IoU.
 
 \section{Evaluation}
 \label{sec:results}
@@ -421,6 +532,168 @@ classification against ground-truth labels on procedurally generated data,
 whereas this measures whether a recovered program rebuilds a human-designed
 conformance part.
 
+\section{Evaluation at scale: 9{,}375 parts, every failure attributed}
+\label{sec:mfinstseg}
+
+The corpus-scale evaluation the previous section owed is the MFInstSeg test
+split~\citep{wu2024aagnet}: 9{,}375 machining parts whose feature instances
+are labelled --- labels we use not for training (the recogniser has none) but
+for \emph{failure attribution}. Each part is recognised cold from its STEP
+file under the full gate of \S\ref{sec:system}, one part per process, on a
+64-core machine in roughly three hours.
+
+\paragraph{Results.} 24.5\% of parts rebuild exactly (\VERIFIED{} through all
+four tests, two-sided IoU included); 98.1\% rebuild within 5\% of volume;
+99.8\% of parts process without a crash or timeout. No incorrect tree is
+accepted silently: every non-\VERIFIED{} part reports which gate it failed and
+by how much. Exact recovery decays with tree complexity --- 9.2\% on parts
+with eight or more labelled features --- and that decay is reported rather
+than truncated away.
+
+\paragraph{Attribution found one weak class.} Correlating failures against the
+dataset's labels contradicted the obvious hypothesis: fillets and chamfers,
+nominally outside the vocabulary, verify at the corpus average, because they
+are sub-tolerance residual by design. The outlier was \emph{blind steps} ---
+partial-depth cuts at the stock boundary --- verifying at 7.5--18\% against
+the 24.5\% average. Residual diffing on the failures produced the diagnosis:
+the trees were not missing cuts, they were missing \emph{material}. Level
+formation modelled a blind step's layer with the recess-floor profile and
+dropped the remaining ledge entirely, and a recovery pass that can only remove
+material can never repair that. This is the gap the symmetric pass of
+\S\ref{sec:system} closes.
+
+\paragraph{The fix, measured on the diagnosis set.} On the twenty worst
+step-family failures, the symmetric pass takes exact rebuilds from 0/20 to
+13/20, ten of them at 0.0\% volume error and 100\% sampled IoU
+(Figure~\ref{fig:recovery}). We report this as a measurement on the diagnosis
+set, not on the corpus: the full-split re-measurement under the fixed
+recogniser is pending, and the 24.5\% headline above is the pre-fix number.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\linewidth]{figures/fig_recovery.png}
+\caption{Blind-step failures before (top) and after (bottom) symmetric
+residual recovery. The pre-fix trees modelled the stepped layer with the
+recess-floor profile, losing the ledge; padding the missing material back
+through the same single-profile gate restores it. Thirteen of the twenty worst
+parts now rebuild exactly.}
+\label{fig:recovery}
+\end{figure}
+
+\section{A benchmark someone else scored: CADBench}
+\label{sec:cadbench}
+
+CADBench~\citep{doris2026cadbench} evaluates CAD reconstruction with a shared
+geometric scorer and publishes per-family results for eleven systems, which
+makes it the one place a direct comparison exists. We ran \code{featuretree}
+on the first 1{,}000 parts of the \emph{extrude} family (ABC-derived parts
+built from sketch-and-extrude operations) and scored the output with the
+benchmark's own code, unmodified: alpha-wrapping, normalisation, inertial
+alignment, and failures --- including our refusals and timeouts --- scored as
+zero, exactly as the benchmark scores everyone else.
+
+\begin{table}[htbp]
+\centering
+\caption{CADBench extrude family, aligned metrics, failures scored as zero.
+\code{featuretree} measured on the first 1{,}000 parts with the benchmark's
+published scorer; comparison systems as published
+by~\citet{doris2026cadbench} (their best configurations on clean input).
+featuretree's own stricter four-test gate passes 93.6\% of the same parts.}
+\label{tab:cadbench}
+\small
+\begin{tabular}{lcccc}
+\toprule
+ & Median IoU $\uparrow$ & Median SIoU $\uparrow$ & Median CD $\downarrow$ & Valid-solid rate \\
+\midrule
+\code{featuretree} & \textbf{0.995} & \textbf{0.854} & \textbf{0.025} & 0.972 \\
+CADFit (agentic)   & 0.859 & 0.679 & 0.038 & \textbf{0.981} \\
+CAD-Recode / Cadrille (supervised) & 0.67--0.71 & $\sim$0.56 & $\sim$0.056 & 0.91--0.97 \\
+Best VLM, from images & 0.412 & {--} & {--} & {--} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Caveats, stated plainly.} Three asymmetries favour us and one does
+not. \code{featuretree} reads the exact STEP the benchmark ships, where the
+learned systems read tessellated meshes --- a richer input, and the comparison
+must be read with that in mind (the benchmark's mesh track, through the scan
+path of \S\ref{sec:scanpath}, is future work). The extrude family is our home
+vocabulary; the benchmark's revolve/fillet/sweep and organic families would
+score us far lower, and a complete entry must report every family, refusals
+and all. This is 1{,}000 of the family's 3{,}000 parts, in shipped order. On
+the other side, valid-solid rate is the one metric where always answering is
+rewarded: our misses are refusals that emit nothing and score zero, where a
+generative system emits \emph{something} --- the benchmark's protocol scores
+the refusal and the confident wrong answer identically, and
+\S\ref{sec:scans} shows what the difference looks like on real parts.
+
+\paragraph{Fusion 360 Gallery, preliminary.} On the reconstruction benchmark
+of \citet{TODO-willis-fusion}, whose published agent reaches 67.5\% exact
+reconstruction with up to 100 search attempts per design, \code{featuretree}
+runs one-shot: on a three-design smoke sample, two reconstruct exactly (0.0\%
+volume error, 100\% IoU) and the third misses at 2.41\% volume. Three designs
+establish feasibility, nothing more; the 1{,}725-design test split is queued
+and will be reported as measured, whatever it says.
+
+\section{Case study: four structured-light scans, against a model that always answers}
+\label{sec:scans}
+
+Four parts were scanned on a structured-light rig (two capture poses, merged;
+open shells with real noise and holes): a turned screwdriver, a prismatic
+clutch hub, a sheet-metal bracket, and a domed moulded end cap. The scan path
+of \S\ref{sec:scanpath} recovers what its vocabulary covers and refuses the
+rest by name:
+
+\begin{table}[htbp]
+\centering
+\caption{Scan-to-CAD on four real parts. featuretree overlap is field IoU
+against the scan's occupancy; deviation is the one-sided scan-to-CAD surface
+distance. The generative baseline is GPT-6.3 Astra~\citep{openai2026astra},
+prompted one-shot with six rendered views per part and asked for a
+\code{build123d} program; its solids are scored by the same judge.}
+\label{tab:scans}
+\small
+\begin{tabular}{llll}
+\toprule
+Part & \code{featuretree} & & Generative baseline \\
+\midrule
+screwdriver & \VERIFIED{} turned, 104 features & 94.8\%, $+0.9$\% vol & 90.7\%, $+3.1$\% vol \\
+clutch hub & \VERIFIED{} prismatic, 3 features & 95.6\%, $+1.7$\% vol & 3.4\%, vol $\sim$12$\times$ \\
+bracket & \REFUSED{}: sheet metal (bends) & 70.8\%, p90 \SI{5.9}{\milli\metre} & 3.9\%, vol $\sim$11$\times$ \\
+end cap & \REFUSED{}: moulded shell (loft) & 92.2\%, p90 \SI{1.8}{\milli\metre} & 1.9\%, vol $\sim$18$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The hub's recovered tree carries fitted curves --- its round body one circle,
+its hex boss thirteen segments --- with deviation median \SI{0.030}{\milli\metre}
+and p90 \SI{0.098}{\milli\metre} against the scan. The two refusals carry
+their diagnosis: the bracket needs a bend vocabulary, and the end cap's
+cross-section varies continuously along its best axis ($\sim$50 distinct
+levels --- the signature of a dome, and the detection a future loft word will
+be built on). Note the end cap's field IoU of 92.2\%: by overlap alone it
+would have \emph{passed}, as a filled solid over an unseen cavity; the
+deviation test is what refused it (\S\ref{sec:scanpath}).
+
+The baseline column is the contrast the refusals exist for. The generative
+model answers on all four parts, and its answers are silhouette-plausible ---
+every render looks like the part --- while three of four are dimensionally
+unusable, with thin-walled parts modelled as filled solids at 11--18$\times$
+the scanned volume. Always answering wins the coverage column and loses every
+measurement; a tool that states ``no model, here is why'' is more useful to a
+scanner operator than one that is confidently wrong in exactly the way a
+render cannot reveal. The baseline was run one-shot by design --- an agentic
+configuration with tool access would be a different, third contender.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\linewidth]{figures/clutch_hub_ab.png}
+\caption{The scanned clutch hub (left of each pair) against its recovered
+three-feature tree re-executed (right), from four viewpoints. Field IoU
+95.6\%, volume $+1.7$\%, deviation p90 \SI{0.098}{\milli\metre}.}
+\label{fig:hub}
+\end{figure}
+
 \section{A negative result: volume comparison admits cancellation}
 \label{sec:cancellation}
 
@@ -433,7 +706,7 @@ against \SI{62}{\cubic\milli\metre} of \emph{uncut} material, a cancellation
 factor of \num{1.01}: on this recovery the two-sided discrepancy and the scalar
 almost coincide.
 
-We report that honestly, because an earlier recovery of the \emph{same part} by
+We report that plainly, because an earlier recovery of the \emph{same part} by
 an earlier version of this recogniser decomposed as
 \SI{19036}{\cubic\milli\metre} over-cut against \SI{4186}{\cubic\milli\metre}
 uncut --- a factor of \num{1.56}. The mechanism is real and the magnitude is a
@@ -513,6 +786,37 @@ report only where an independent, Boolean-free measurement has confirmed it,
 and it is least safe exactly where it matters most --- on the recoveries that
 failed. Any verifier built on Booleans inherits the same problem.
 
+\section{A second negative result: recovery in a mismatched frame}
+\label{sec:framebug}
+
+Residual recovery diffs the emitted tree against the input, which presumes the
+two share a frame. For the extrude path they differ only by base height along
+the axis, and the code assumed exactly that. The layered path, however,
+normalises its outline to the origin --- so for every layered candidate the
+``residual'' was the difference between two \emph{laterally offset}
+interpenetrating copies of the part. What follows is instructive about how
+such a bug survives: the garbage residual produced garbage cuts; the first cut
+was a Boolean no-op (its faces coincident with the misplaced body), which no
+test noticed; the second pass then re-traced the unchanged residual into a
+degenerate self-crossing profile whose extrusion removed the \emph{entire
+part}; and the progress test --- ``did the volume shrink?'' --- read
+annihilation as progress. The catastrophically wrong candidate then simply
+lost the verification stage to the unrecovered one, so the pipeline's output
+remained correct while recovery silently did nothing for an entire class of
+parts --- the blind-step class of \S\ref{sec:mfinstseg}, whose layered
+candidates were precisely the ones needing recovery.
+
+Three tests now close this. The frame is measured, not assumed: candidate
+placements are compared by actual overlap volume, and if no placement meets
+the tree, recovery declines to run. A trial cut that leaves the tree with less
+material than the input holds is rejected --- cutting below the target is not
+progress. And a traced residual profile whose deduplicated vertices do not
+form a simple polygon is refused before it can build. The general lesson
+repeats \S\ref{sec:cancellation}'s: each stage of a recovery pipeline needs
+its own acceptance test, because a sound final gate converts upstream nonsense
+into silent no-ops rather than visible failures --- the output stays right
+while the capability quietly fails to exist.
+
 \section{Design intent, scored against the designer's own PMI}
 \label{sec:intent}
 
@@ -584,8 +888,36 @@ the truth itself: a designer may dimension two holes of one pattern separately.
 \label{sec:limits}
 
 \begin{itemize}
-\item \textbf{Eleven parts.} A demonstration of the contract, not a study of a
-  rate. A corpus-scale evaluation remains the obvious next step.
+\item \textbf{Code versions differ across tables.} The NIST and intent numbers
+  are from the archived v0.2.0-era recogniser; the MFInstSeg corpus numbers
+  predate the symmetric-recovery fix (whose effect is so far measured only on
+  the twenty-part diagnosis set); the CADBench and scan numbers are from the
+  current development head. A single-version re-measurement of everything is
+  the first item of future work, and no number here should be read as from one
+  build.
+\item \textbf{Input modality favours us on CADBench.} We read the exact STEP;
+  the compared systems read meshes. The claim that survives this caveat is
+  narrower than the table: given the B-rep, a training-free verifier-gated
+  recogniser outperforms learned mesh-input systems on their own scorer's
+  geometry metrics, on the family its vocabulary covers.
+\item \textbf{One benchmark family, partially.} CADBench results cover 1{,}000
+  of 3{,}000 extrude-family parts and none of the five other families; the
+  Fusion 360 Gallery result is a three-design smoke sample. Both complete runs
+  are queued, and the per-family results --- including the organic family,
+  where this recogniser will mostly refuse --- will be reported whatever they
+  show.
+\item \textbf{Complexity decay is unsolved.} Exact recovery on MFInstSeg falls
+  to 9.2\% on parts with eight or more labelled features; the gate holds (the
+  misses are reported, not mis-accepted), but the vocabulary and carving
+  depth do not yet compose to deep trees.
+\item \textbf{The scan case study is four parts.} It demonstrates the
+  contract on real scanner output --- recover or refuse with a named class ---
+  and the contrast with an always-answering baseline; it is not a rate, and
+  the baseline was deliberately one-shot.
+\item \textbf{Sheet metal and moulded shells are outside the scan vocabulary.}
+  Both refusal classes are named by the recogniser itself; bends and lofts
+  are the two vocabulary items the case study says to build next, in that
+  order of difficulty.
 \item \textbf{Equivalence, and some intent.} Verification certifies that $E(T)$
   matches $S$, not that $T$ is the designer's history. Section~\ref{sec:intent}
   recovers holes, patterns, units and standard sizes, scored on eleven parts;
@@ -610,39 +942,52 @@ the truth itself: a designer may dimension two holes of one pattern separately.
 \item \textbf{Tolerances are uncalibrated.} $\epsilon$ was chosen to separate
   observed successes from observed failures on the parts tested. It is not
   derived from a manufacturing tolerance model.
-\item \textbf{\PARTIAL{} failures are not attributed.} We did not separate
-  shortfalls caused by geometry outside the vocabulary from those caused by
-  defects in the input files, which NIST documents as present. With no part
-  refused, this is now the whole of the failure analysis, and it is the largest
-  piece of work this evaluation still owes.
+\item \textbf{NIST \PARTIAL{} failures remain unattributed.} On the NIST
+  corpus we did not separate shortfalls caused by geometry outside the
+  vocabulary from those caused by defects in the input files, which NIST
+  documents as present. \S\ref{sec:mfinstseg} shows what attribution looks
+  like where labels exist; the eleven NIST parts still lack it.
 \end{itemize}
 
 \section{Conclusion}
 
-The methods here are not new; their availability is. A capability described in
-the literature in 1995, shipped commercially since 1998 and standardised in
-AP242 is still absent from open CAD, and that gap is a practical problem for
-anyone building on FreeCAD, Onshape or a code-CAD toolchain. We have shown that
-a training-free implementation reaches a useful contract on standard
-conformance geometry --- a tree for every part, a quarter of the corpus
-accepted with no incorrect acceptances, and the rest labelled rather than
-guessed at, overlapping their inputs by \SI{93.5}{\percent} or more. We have also
-measured a real weakness in the acceptance criterion we began with. It was not
-hypothetical: a better recogniser, by offering more candidates, produced two
-false accepts under it, and the two-sided test that now gates every result
-removed them.
+The methods here are not new; a callable, measured implementation of them
+still is. A capability described in the literature in 1995, shipped
+commercially since 1998 and standardised in AP242 remains absent from open
+CAD and from every library a program can call, and that gap is a practical
+problem for anyone building on FreeCAD, Onshape or a code-CAD toolchain. We
+have shown that a training-free implementation reaches a useful contract at
+scale --- on 9{,}375 labelled parts, a quarter rebuilt exactly, 98\% within
+5\% of volume, and every miss attributed to the test it failed; that the same
+contract extended to scanned input recovers real parts or refuses them by
+named class, where a generative baseline answers always and is dimensionally
+wrong by an order of magnitude on three parts of four; and that on the one
+benchmark where eleven systems were scored by a third party's code, the
+verifier-gated recogniser leads every geometry metric on its home family,
+with the input-modality caveat stated. We have also measured two real
+weaknesses in our own machinery --- cancellation inside a volume criterion,
+and recovery against an assumed frame --- both found because the pipeline
+reports its failures instead of smoothing them, and both now gated. The
+failure-attribution loop that turned a benchmark number into a diagnosis, a
+diagnosis into a vocabulary word, and the word into 13/20 exact rebuilds on
+the parts that motivated it is, we think, the report's most transferable
+finding: a recogniser that says precisely how it failed is one that can be
+systematically improved.
 
 \section*{Availability}
 
-\code{featuretree} is MIT-licensed and has been publicly available since
-2026-06-26 at \url{https://github.com/punkfab/featuretree}; the recognition
-component dates from 2026-07-10. Every number reported here is reproduced by the
-commands in \code{paper/figures/README.md}, verified against the repository at
-commit \code{5ae85ac} (2026-09-29), whose \code{paper/figures/recovered/}
-holds every recovered tree the figures were measured on. \textbf{Note that this
-is later than the tagged v0.1.0 release}: layered recognition and the two-sided
-gate postdate that tag, so v0.1.0 does not reproduce these figures. The prior-art scan supporting
-\S\ref{sec:related} is in \code{paper/prior-art/FINDINGS.md}.
+The v0.2.0-era recogniser that produced the NIST and intent results was
+MIT-licensed and publicly available from 2026-06-26, and remains archived with
+this paper's earlier versions (DOIs below); those numbers are reproduced by
+the commands in \code{paper/figures/README.md} against the archived tree.
+Development has since moved to a commercial branch, and we state plainly that
+the new results in \S\ref{sec:mfinstseg}--\S\ref{sec:scans} are from that
+branch and are not reproducible from the public archive today; the datasets
+(MFInstSeg, CADBench, the Fusion 360 Gallery) and the scoring code for
+CADBench are public, and our per-part result records are available from the
+author on request. The prior-art scan supporting \S\ref{sec:related} is in
+\code{paper/prior-art/FINDINGS.md}. The Fusion 360 Gallery dataset is licensed
+for non-commercial research use, and our use of it here is confined to that.
 
 This paper is archived as a preprint at
 \href{https://doi.org/10.5281/zenodo.22848792}{\texttt{10.5281/zenodo.22848792}}, the
