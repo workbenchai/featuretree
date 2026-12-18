@@ -33,12 +33,17 @@ AMI=$(aws ssm get-parameter --profile $PROFILE --region $REGION \
 cat > /tmp/userdata.sh <<EOF
 #!/bin/bash
 exec > /var/log/campaign-boot.log 2>&1
-sudo -u ec2-user -i bash -c '
-  export RESULTS_S3="$PREFIX"
-  aws s3 cp "$PREFIX/stage/featuretree.tar.gz" /tmp/ && mkdir -p ~/ftboot && \
-    tar xzf /tmp/featuretree.tar.gz -C ~/ftboot
-  bash ~/ftboot/benchmarks/aws_bench_job.sh
-'
+# NOT `sudo -i bash -c '<multi-line>'`: the login shell re-evaluates the block,
+# collapsing newlines and stripping quotes -- the first campaign died at line 1
+# ("export: 's3://...': not a valid identifier"). A real script file instead.
+cat > /home/ec2-user/boot.sh <<BOOT
+export RESULTS_S3="$PREFIX"
+aws s3 cp "$PREFIX/stage/featuretree.tar.gz" /tmp/
+mkdir -p ~/ftboot && tar xzf /tmp/featuretree.tar.gz -C ~/ftboot
+bash ~/ftboot/benchmarks/aws_bench_job.sh
+BOOT
+chown ec2-user:ec2-user /home/ec2-user/boot.sh
+sudo -u ec2-user -H bash /home/ec2-user/boot.sh
 EOF
 
 echo "== launching $TYPE ($AMI) =="
