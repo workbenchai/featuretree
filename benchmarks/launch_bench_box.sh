@@ -13,6 +13,8 @@ REGION=us-east-1
 BUCKET=s3://wb-featuretree-bench-839026370373
 PREFIX="$BUCKET/campaign1"
 TYPE=c7a.16xlarge
+STAGES="${1:-}"                       # optional: stage list for this box, e.g. "benchF benchA"
+NAME_TAG="ft-bench-$(echo "${STAGES:-campaign1}" | tr ' ' '+')"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
 COMMIT=$(git -C "$REPO" rev-parse --short HEAD)
@@ -38,6 +40,7 @@ exec > /var/log/campaign-boot.log 2>&1
 # ("export: 's3://...': not a valid identifier"). A real script file instead.
 cat > /home/ec2-user/boot.sh <<BOOT
 export RESULTS_S3="$PREFIX"
+export STAGES="$STAGES"
 aws s3 cp "$PREFIX/stage/featuretree.tar.gz" /tmp/
 mkdir -p ~/ftboot && tar xzf /tmp/featuretree.tar.gz -C ~/ftboot
 bash ~/ftboot/benchmarks/aws_bench_job.sh
@@ -53,6 +56,6 @@ aws ec2 run-instances --profile $PROFILE --region $REGION \
     --instance-initiated-shutdown-behavior terminate \
     --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":200,"VolumeType":"gp3"}}]' \
     --user-data file:///tmp/userdata.sh \
-    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=ft-bench-campaign1},{Key=commit,Value=$COMMIT}]" \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME_TAG},{Key=commit,Value=$COMMIT}]" \
     --query 'Instances[0].InstanceId' --output text
 echo "== launched; watch $PREFIX/results/ and job.log =="

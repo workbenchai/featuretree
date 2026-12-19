@@ -43,16 +43,26 @@ aws s3 cp "$RESULTS_S3/stage/featuretree.tar.gz" /tmp/ && mkdir -p ~/featuretree
 aws s3 cp "$RESULTS_S3/stage/cadbench_repo.tar.gz" /tmp/ && mkdir -p ~/cadbench && \
     tar xzf /tmp/cadbench_repo.tar.gz -C ~/cadbench
 
+# STAGES: which parts of the campaign this box runs, so stages can fan out
+# across parallel boxes. Default: the whole campaign in sequence.
+STAGES="${STAGES:-benchE benchB benchF benchA f360 mfinstseg}"
+has () { case " $STAGES " in *" $1 "*) return 0;; *) return 1;; esac; }
+echo "== stages: $STAGES =="
+
 echo "== data =="
 mkdir -p ~/data/cadbench ~/data/f360
+if has benchE || has benchB || has benchF || has benchA || has benchEredo; then
 ~/ft-venv/bin/python - <<'EOF'
 from huggingface_hub import snapshot_download
 snapshot_download('DeCoDELab/CADBench', repo_type='dataset', local_dir='/home/ec2-user/data/cadbench',
                   allow_patterns=['data/bench1A-*', 'data/bench0-*', 'data/bench0F-*', 'data/bench1B-*'])
 EOF
-curl -sS -L -o /tmp/r101.zip \
-  "https://fusion-360-gallery-dataset.s3.us-west-2.amazonaws.com/reconstruction/r1.0.1/r1.0.1.zip"
-unzip -q /tmp/r101.zip -d ~/data/f360 && rm /tmp/r101.zip
+fi
+if has f360; then
+    curl -sS -L -o /tmp/r101.zip \
+      "https://fusion-360-gallery-dataset.s3.us-west-2.amazonaws.com/reconstruction/r1.0.1/r1.0.1.zip"
+    unzip -q /tmp/r101.zip -d ~/data/f360 && rm /tmp/r101.zip
+fi
 
 recognize () {   # out-name, runner args...   never fatal: the runner is resumable, so a
     local name="$1"; shift                    # crash (OOM) gets ONE retry at half workers,
@@ -70,18 +80,27 @@ run_family () {  # name, shard-glob
     local name="$1"; shift
     recognize "$name" "$@"
     echo "== score $name =="
-    ~/score-venv/bin/python ~/featuretree/benchmarks/cadbench_score.py ~/runs/"$name" \
+    timeout 7200 ~/score-venv/bin/python ~/featuretree/benchmarks/cadbench_score.py ~/runs/"$name" \
         --cadbench-repo ~/cadbench --out ~/runs/"$name"/metrics.json || true
     tar czf /tmp/"$name"_full.tar.gz -C ~/runs "$name" --exclude "$name/steps" --exclude "$name/gt" || true
     aws s3 cp /tmp/"$name"_full.tar.gz "$RESULTS_S3/results/" || true
     aws s3 cp ~/runs/"$name"/metrics.json "$RESULTS_S3/results/${name}_metrics.json" || true
 }
 
-run_family benchE ~/data/cadbench/data/bench1A-*.parquet
-run_family benchB ~/data/cadbench/data/bench0-*.parquet
-run_family benchF ~/data/cadbench/data/bench0F-*.parquet
-run_family benchA ~/data/cadbench/data/bench1B-*.parquet
+if has benchE; then run_family benchE ~/data/cadbench/data/bench1A-*.parquet; fi
+if has benchEredo; then
+    echo "== benchE timeout redo: resume over the kept records =="
+    mkdir -p ~/runs/benchE
+    aws s3 cp "$RESULTS_S3/partial/benchE_records.jsonl" /tmp/benchE_prev.jsonl
+    grep -v '"reason": "timeout after' /tmp/benchE_prev.jsonl > ~/runs/benchE/records.jsonl || true
+    wc -l ~/runs/benchE/records.jsonl
+    run_family benchE ~/data/cadbench/data/bench1A-*.parquet
+fi
+if has benchB; then run_family benchB ~/data/cadbench/data/bench0-*.parquet; fi
+if has benchF; then run_family benchF ~/data/cadbench/data/bench0F-*.parquet; fi
+if has benchA; then run_family benchA ~/data/cadbench/data/bench1B-*.parquet; fi
 
+if has f360; then
 echo "== F360 test split =="
 ~/ft-venv/bin/python - <<'EOF'
 import json
@@ -93,7 +112,9 @@ EOF
 recognize f360 --steps-list ~/f360_steps.txt
 tar czf /tmp/f360_full.tar.gz -C ~/runs f360 --exclude f360/steps --exclude f360/gt || true
 aws s3 cp /tmp/f360_full.tar.gz "$RESULTS_S3/results/" || true
+fi
 
+if has mfinstseg; then
 echo "== MFInstSeg re-measurement (9,375 parts, fixed recogniser) =="
 aws s3 cp "$RESULTS_S3/stage/mfinstseg_steps.tgz" /tmp/ && mkdir -p ~/data/mfsteps && \
     tar xzf /tmp/mfinstseg_steps.tgz -C ~/data/mfsteps && rm /tmp/mfinstseg_steps.tgz
@@ -104,5 +125,6 @@ tar czf /tmp/mfinstseg_full.tar.gz -C ~/runs mfinstseg --exclude mfinstseg/steps
     --exclude mfinstseg/gt --exclude mfinstseg/gen || true
 aws s3 cp /tmp/mfinstseg_full.tar.gz "$RESULTS_S3/results/" || true
 aws s3 cp ~/runs/mfinstseg/records.jsonl "$RESULTS_S3/results/mfinstseg_records.jsonl" || true
+fi
 
-echo "== campaign complete =="
+echo "== campaign complete: $STAGES =="
