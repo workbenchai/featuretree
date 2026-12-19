@@ -27,6 +27,57 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 
 
+class Worker:
+    """One persistent worker process; the owning thread feeds it parts."""
+
+    def __init__(self, out_dir, timeout):
+        self.out_dir, self.timeout, self.p = out_dir, timeout, None
+
+    def _spawn(self):
+        self.p = subprocess.Popen(
+            [sys.executable, __file__, "--worker", self.out_dir, "--out", self.out_dir],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, start_new_session=True)
+
+    def _kill(self):
+        if self.p is not None:
+            try:
+                os.killpg(self.p.pid, signal.SIGKILL)
+            except Exception:
+                self.p.kill()
+            self.p.wait()
+            self.p = None
+
+    def run(self, step_path, file_id):
+        import selectors
+        t0 = time.time()
+        if self.p is None or self.p.poll() is not None:
+            self._spawn()
+        try:
+            self.p.stdin.write(f"{step_path}\t{file_id}\n")
+            self.p.stdin.flush()
+            sel = selectors.DefaultSelector()
+            sel.register(self.p.stdout, selectors.EVENT_READ)
+            rec = None
+            while rec is None:
+                left = self.timeout - (time.time() - t0)
+                if left <= 0 or not sel.select(left):
+                    self._kill()
+                    rec = {"verified": False, "reason": f"timeout after {self.timeout}s"}
+                    break
+                line = self.p.stdout.readline()
+                if not line:                                  # EOF: the worker died
+                    self._kill()
+                    rec = {"verified": False, "reason": "worker crashed"}
+                elif line.startswith("@@REC@@"):
+                    rec = json.loads(line[len("@@REC@@"):])
+        except Exception as e:
+            self._kill()
+            rec = {"verified": False, "reason": f"{type(e).__name__}: {e}"}
+        rec.update({"file_id": file_id, "seconds": round(time.time() - t0, 1)})
+        return rec
+
+
 def one(step_path, out_dir, file_id, timeout):
     """Run the single-part worker in a fresh process; returns the record dict.
 
@@ -59,7 +110,26 @@ def one(step_path, out_dir, file_id, timeout):
     return rec
 
 
-def single(step_path, out_dir, name):
+def worker_loop(out_dir):
+    """Persistent worker: import the CAD stack once, then one part per stdin line
+    ("step_path\\tname"), one @@REC@@-tagged JSON line per part on stdout. The risky
+    OCC calls inside recognition still run in forkserver children, so a segfault
+    there costs a candidate, not this worker; if the worker itself dies, the parent
+    respawns it and the part is recorded as crashed."""
+    sys.path.insert(0, str(HERE))
+    for line in sys.stdin:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        step_path, name = line.split("\t")
+        try:
+            single(step_path, out_dir, name, tag="@@REC@@")
+        except BaseException as e:   # keep serving: one bad part must not end the worker
+            print("@@REC@@" + json.dumps({"verified": False,
+                  "reason": f"{type(e).__name__}: {e}"}), flush=True)
+
+
+def single(step_path, out_dir, name, tag=""):
     """Worker body: recognise one STEP, emit the rebuilt solid, print one JSON line."""
     sys.path.insert(0, str(HERE))
     import numpy as np
@@ -82,7 +152,7 @@ def single(step_path, out_dir, name):
         with open(gen / f"{name}.ir.json", "w") as fh:
             json.dump(spec, fh)
         rec["emitted"] = True
-    print(json.dumps(rec), flush=True)
+    print(tag + json.dumps(rec), flush=True)
 
 
 def main():
@@ -96,7 +166,12 @@ def main():
     ap.add_argument("--timeout", type=int, default=240)
     ap.add_argument("--single", help=argparse.SUPPRESS)
     ap.add_argument("--name", help=argparse.SUPPRESS)
+    ap.add_argument("--worker", help=argparse.SUPPRESS)
+    ap.add_argument("--fresh-process", action="store_true",
+                    help="one fresh process per part (the old, slow isolation)")
     a = ap.parse_args()
+    if a.worker:
+        return worker_loop(a.worker)
     if a.single:
         return single(a.single, a.out, a.name)
 
@@ -136,8 +211,18 @@ def main():
     print(f"{len(todo)} parts to run ({len(done)} already done)", flush=True)
 
     n_ok = 0
+    if a.fresh_process:
+        runner = lambda sp, fid: one(sp, str(out), fid, a.timeout)
+    else:
+        import threading
+        _local = threading.local()
+        def runner(sp, fid):
+            w = getattr(_local, "w", None)
+            if w is None:
+                w = _local.w = Worker(str(out), a.timeout)
+            return w.run(sp, fid)
     with open(rec_path, "a") as log, ThreadPoolExecutor(a.workers) as pool:
-        futs = [pool.submit(one, sp, str(out), fid, a.timeout) for sp, fid in todo]
+        futs = [pool.submit(runner, sp, fid) for sp, fid in todo]
         for i, f in enumerate(futs, 1):
             rec = f.result()
             n_ok += bool(rec.get("emitted"))

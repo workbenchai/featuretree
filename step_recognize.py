@@ -1546,34 +1546,50 @@ def _recognize(step_path, name=None, verify=True, recover=True):
     # looked at along the three principal axes. These cut hundreds of sections, which is where
     # OpenCASCADE segfaults on unlucky geometry (CTC-02 died with "no output" in one run of three),
     # so each runs in its own fresh process -- a crash costs that candidate, not the part -- and
-    # the six run concurrently.
-    from concurrent.futures import ThreadPoolExecutor
-    jobs = [(kind, ax) for kind in ("_shell_file", "_layers_file")
-            for ax in ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))]
-    # capped: six OCCT processes, each multi-threaded, saturated a 28-core box and it hung
-    with ThreadPoolExecutor(int(os.environ.get("FEATURETREE_JOBS", "3"))) as pool:
-        got = list(pool.map(lambda j: _isolated(j[0], (str(step_path), name, j[1]), fallback=None), jobs))
-    for g in got:
-        if g is not None:
-            spec_, extras_ = g
-            cands.append((spec_, {**extras_, "axis": Vector(*extras_["axis"])}))
-    if not cands:
-        raise ValueError("neither a recognizable extrude nor a body of revolution")
+    # the six run concurrently. Built LAZILY: Pass 1 returns the first verified candidate and
+    # extrudes rank first, so when a plain extrude verifies these six were never consulted --
+    # skipping them changes no verdict and saves most of an easy part's clock.
+    def _shell_layer_cands():
+        from concurrent.futures import ThreadPoolExecutor
+        jobs = [(kind, ax) for kind in ("_shell_file", "_layers_file")
+                for ax in ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))]
+        # capped: six OCCT processes, each multi-threaded, saturated a 28-core box and it hung
+        with ThreadPoolExecutor(int(os.environ.get("FEATURETREE_JOBS", "3"))) as pool:
+            got = list(pool.map(lambda j: _isolated(j[0], (str(step_path), name, j[1]), fallback=None), jobs))
+        return [(spec_, {**extras_, "axis": Vector(*extras_["axis"])})
+                for spec_, extras_ in (g for g in got if g is not None)]
+
     if not verify:
+        cands = cands or _shell_layer_cands()
+        if not cands:
+            raise ValueError("neither a recognizable extrude nor a body of revolution")
         spec, extras = cands[0]
         return spec, _report_for(spec, extras, name)
 
     # Pass 1: prefer a candidate whose BASE verifies with NO recovery — the simplest clean extrude /
     # revolve (this is what keeps an L extruded along Y from being "recovered" as a box + a carve).
+    # Extrude/revolve candidates are verified first; the shell/layered six are built only if needed.
     reports = []
-    for spec, extras in cands:
-        report = _report_for(spec, extras, name)
-        report.update(_isolated("_verify_file", (spec, str(step_path), report), fallback={
-            "verified": False, "reason": "re-emit crashed the geometry kernel",
-            "vol_orig": round(orig.volume, 1)}))
-        if report["verified"]:
-            return spec, report
-        reports.append((spec, extras, report))
+    def _verify_pass1(group):
+        for spec, extras in group:
+            report = _report_for(spec, extras, name)
+            report.update(_isolated("_verify_file", (spec, str(step_path), report), fallback={
+                "verified": False, "reason": "re-emit crashed the geometry kernel",
+                "vol_orig": round(orig.volume, 1)}))
+            if report["verified"]:
+                return spec, report
+            reports.append((spec, extras, report))
+        return None
+
+    hit = _verify_pass1(cands)
+    if hit:
+        return hit
+    extra = _shell_layer_cands()
+    if not cands and not extra:
+        raise ValueError("neither a recognizable extrude nor a body of revolution")
+    hit = _verify_pass1(extra)
+    if hit:
+        return hit
 
     # Pass 2: multi-axis recovery per extrude candidate (rank order); first that verifies wins.
     # Best overlap first; volume error only when unmeasured. A tree that is not one closed body
