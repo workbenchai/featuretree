@@ -1747,16 +1747,74 @@ def _cyl_hole(face, base_z, top_z, warnings, outline_arcs=frozenset()):
             "through": through, "side": side, "depth": round(zhi - zlo, 4)}
 
 
+_ISO_CTX = None     # lazily started forkserver context, one per recognizer process
+
+
+def _iso_entry(fn_name, args, conn):
+    """Forkserver child: run the function and send ('ok', result) or ('err', why)."""
+    try:
+        conn.send(("ok", getattr(sys.modules[__name__], fn_name)(*args)))
+    except BaseException as e:            # noqa: BLE001 -- the whole point is to report anything
+        try:
+            conn.send(("err", f"{type(e).__name__}: {e}"))
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
 def _isolated(fn_name, args, fallback=None, timeout=900):
-    """Run step_recognize.<fn_name>(*args) in a FRESH Python process and return its result, or
+    """Run step_recognize.<fn_name>(*args) in its OWN process and return its result, or
     `fallback` if it crashes, errors or times out.
 
     OpenCASCADE can segfault inside a Boolean on unlucky geometry, and a segfault kills the whole
     recognition -- every candidate, not just the one that crashed (NIST CTC-02 came back as "no
-    output" after 456 s although each candidate recognised fine alone). A first version FORKED,
-    and deadlocked: forking a process with live threads can copy a lock another thread held, and
-    the child waited on it forever at 0% CPU. A fresh interpreter cannot inherit a held lock; it
-    costs a few seconds of start-up, and the timeout bounds any hang."""
+    output" after 456 s although each candidate recognised fine alone). A first version FORKED
+    the recognizer directly, and deadlocked: forking a process with live threads can copy a lock
+    another thread held, and the child waited on it forever at 0% CPU. The second version spawned
+    a fresh interpreter per call, which cannot inherit a held lock -- but re-imported the CAD
+    stack every time, and that import tax (~1 s warm, 4 s cold, around ten calls per part) was
+    most of recognition's wall clock. This version uses a FORKSERVER: one clean, single-threaded
+    server process imports this module once, then forks a pristine child per call in
+    milliseconds. The server never runs recognizer code itself, so it holds no locks a fork
+    could copy; a crashing child dies alone; the timeout still bounds any hang. Set
+    FT_SPAWN_ISOLATED=1 to fall back to fresh-interpreter spawns."""
+    if os.environ.get("FT_SPAWN_ISOLATED"):
+        return _isolated_spawn(fn_name, args, fallback, timeout)
+    _main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    if not _main_file or not os.path.exists(_main_file):
+        # interactive / stdin parent: forkserver start-up re-runs __main__ and would crash
+        return _isolated_spawn(fn_name, args, fallback, timeout)
+    global _ISO_CTX
+    import multiprocessing as mp
+    if _ISO_CTX is None:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        ctx = mp.get_context("forkserver")
+        ctx.set_forkserver_preload(["step_recognize"])
+        _ISO_CTX = ctx
+    try:
+        recv, send = _ISO_CTX.Pipe(duplex=False)
+        p = _ISO_CTX.Process(target=_iso_entry, args=(fn_name, args, send))
+        p.start()
+        send.close()
+        if not recv.poll(timeout):
+            p.kill()
+            p.join()
+            return ({**fallback, "reason": f"{fn_name} timed out after {timeout} s"}
+                    if isinstance(fallback, dict) else fallback)
+        status, payload = recv.recv()    # EOFError here means the child crashed
+        p.join(10)
+        if status == "ok":
+            return payload
+        return ({**fallback, "reason": f"{fn_name}: {str(payload)[:200]}"}
+                if isinstance(fallback, dict) else fallback)
+    except Exception as e:
+        return ({**fallback, "reason": f"{fn_name}: {type(e).__name__}: {e}"}
+                if isinstance(fallback, dict) else fallback)
+
+
+def _isolated_spawn(fn_name, args, fallback=None, timeout=900):
+    """The fresh-interpreter path: slow but with no shared machinery at all."""
     import pickle
     import subprocess
     code = ("import sys, pickle; sys.path.insert(0, %r); import step_recognize as sr; "
