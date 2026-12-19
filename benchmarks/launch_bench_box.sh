@@ -33,7 +33,7 @@ AMI=$(aws ssm get-parameter --profile $PROFILE --region $REGION \
 cat > /tmp/userdata.sh <<EOF
 #!/bin/bash
 exec > /var/log/campaign-boot.log 2>&1
-# NOT `sudo -i bash -c '<multi-line>'`: the login shell re-evaluates the block,
+# NOT sudo -i with an inline multi-line block: the login shell re-evaluates it,
 # collapsing newlines and stripping quotes -- the first campaign died at line 1
 # ("export: 's3://...': not a valid identifier"). A real script file instead.
 cat > /home/ec2-user/boot.sh <<BOOT
