@@ -16,6 +16,7 @@ Scoring happens separately (cadbench_score.py, official CADBench metric code).
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,18 +28,31 @@ HERE = Path(__file__).resolve().parent.parent
 
 
 def one(step_path, out_dir, file_id, timeout):
-    """Run the single-part worker in a fresh process; returns the record dict."""
+    """Run the single-part worker in a fresh process; returns the record dict.
+
+    The worker spawns its own _isolated grandchildren, so it gets a fresh process
+    GROUP and a timeout kills the whole group -- subprocess.run's own timeout only
+    killed the direct child, orphaning grandchildren that spun for hours (48 of
+    them wedged the first campaign box)."""
     t0 = time.time()
     try:
-        p = subprocess.run(
+        p = subprocess.Popen(
             [sys.executable, __file__, "--single", step_path, "--out", out_dir,
              "--name", file_id],
-            capture_output=True, text=True, timeout=timeout)
-        line = (p.stdout.strip().splitlines() or ["{}"])[-1]
-        rec = json.loads(line) if line.startswith("{") else {
-            "verified": False, "reason": f"worker died (exit {p.returncode})"}
-    except subprocess.TimeoutExpired:
-        rec = {"verified": False, "reason": f"timeout after {timeout}s"}
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+        try:
+            out_s, _ = p.communicate(timeout=timeout)
+            line = (out_s.strip().splitlines() or ["{}"])[-1]
+            rec = json.loads(line) if line.startswith("{") else {
+                "verified": False, "reason": f"worker died (exit {p.returncode})"}
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except Exception:
+                p.kill()
+            p.communicate()
+            rec = {"verified": False, "reason": f"timeout after {timeout}s"}
     except Exception as e:
         rec = {"verified": False, "reason": f"{type(e).__name__}: {e}"}
     rec.update({"file_id": file_id, "seconds": round(time.time() - t0, 1)})
