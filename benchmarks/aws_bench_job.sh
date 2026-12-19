@@ -10,15 +10,26 @@
 set -euo pipefail
 
 RESULTS_S3="${RESULTS_S3:?set RESULTS_S3, e.g. s3://bucket/prefix}"
-WORKERS_REC="${WORKERS_REC:-56}"
+WORKERS_REC="${WORKERS_REC:-48}"      # 56 OOM-killed benchE at part 2,910 on 128 GB
 WORKERS_SCORE="${WORKERS_SCORE:-24}"
 
 sudo shutdown -h +960                           # hard failsafe: box dies in 16 h no matter what
-trap 'aws s3 cp /tmp/job.log "$RESULTS_S3/job.log" || true; sudo shutdown -h now' EXIT
+trap 'kill "${SYNC_PID:-0}" 2>/dev/null; aws s3 cp /tmp/job.log "$RESULTS_S3/job.log" || true; sudo shutdown -h now' EXIT
 exec > >(tee /tmp/job.log) 2>&1
 
 echo "== deps =="
 sudo dnf install -y -q python3.11 python3.11-pip git unzip libglvnd-opengl mesa-libGL || true
+# 64 GB swap: a burst of heavy parts must page, not summon the OOM killer
+sudo fallocate -l 64G /swapfile && sudo chmod 600 /swapfile && \
+    sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile || echo "swap setup failed; continuing"
+# partial-results sync: a crash costs at most five minutes of compute, never a stage
+( while true; do
+      for f in ~/runs/*/records.jsonl; do
+          [ -f "$f" ] && aws s3 cp "$f" \
+              "$RESULTS_S3/partial/$(basename "$(dirname "$f")")_records.jsonl" --quiet || true
+      done
+      sleep 300
+  done ) & SYNC_PID=$!
 python3.11 -m venv ~/ft-venv
 ~/ft-venv/bin/pip install -q build123d trimesh numpy scipy shapely scikit-image libigl \
     networkx rtree pyarrow pandas huggingface_hub
@@ -43,18 +54,26 @@ curl -sS -L -o /tmp/r101.zip \
   "https://fusion-360-gallery-dataset.s3.us-west-2.amazonaws.com/reconstruction/r1.0.1/r1.0.1.zip"
 unzip -q /tmp/r101.zip -d ~/data/f360 && rm /tmp/r101.zip
 
+recognize () {   # out-name, runner args...   never fatal: the runner is resumable, so a
+    local name="$1"; shift                    # crash (OOM) gets ONE retry at half workers,
+    echo "== recognize $name =="              # and a failed stage still uploads and moves on
+    ~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py "$@" \
+        --out ~/runs/"$name" --workers "$WORKERS_REC" --timeout 240 || {
+        echo "== $name runner died; resuming once at $((WORKERS_REC / 2)) workers =="
+        ~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py "$@" \
+            --out ~/runs/"$name" --workers "$((WORKERS_REC / 2))" --timeout 240 || \
+            echo "== $name INCOMPLETE after retry; shipping what exists =="
+    }
+}
+
 run_family () {  # name, shard-glob
     local name="$1"; shift
-    echo "== recognize $name =="
-    ~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py "$@" \
-        --out ~/runs/"$name" --workers "$WORKERS_REC" --timeout 240
+    recognize "$name" "$@"
     echo "== score $name =="
     ~/score-venv/bin/python ~/featuretree/benchmarks/cadbench_score.py ~/runs/"$name" \
         --cadbench-repo ~/cadbench --out ~/runs/"$name"/metrics.json || true
-    tar czf /tmp/"$name".tar.gz -C ~/runs "$name"/records.jsonl "$name"/metrics.json \
-        $(cd ~/runs && ls "$name"/gen/*.ir.json 2>/dev/null | head -0; echo "")
-    tar czf /tmp/"$name"_full.tar.gz -C ~/runs "$name" --exclude "$name/steps" --exclude "$name/gt"
-    aws s3 cp /tmp/"$name"_full.tar.gz "$RESULTS_S3/results/"
+    tar czf /tmp/"$name"_full.tar.gz -C ~/runs "$name" --exclude "$name/steps" --exclude "$name/gt" || true
+    aws s3 cp /tmp/"$name"_full.tar.gz "$RESULTS_S3/results/" || true
     aws s3 cp ~/runs/"$name"/metrics.json "$RESULTS_S3/results/${name}_metrics.json" || true
 }
 
@@ -71,21 +90,19 @@ root = '/home/ec2-user/data/f360/r1.0.1/reconstruction'
 open('/home/ec2-user/f360_steps.txt', 'w').write(
     '\n'.join(f'{root}/{i}.step' for i in tt['test']))
 EOF
-~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py \
-    --steps-list ~/f360_steps.txt --out ~/runs/f360 --workers "$WORKERS_REC" --timeout 240
-tar czf /tmp/f360_full.tar.gz -C ~/runs f360 --exclude f360/steps --exclude f360/gt
-aws s3 cp /tmp/f360_full.tar.gz "$RESULTS_S3/results/"
+recognize f360 --steps-list ~/f360_steps.txt
+tar czf /tmp/f360_full.tar.gz -C ~/runs f360 --exclude f360/steps --exclude f360/gt || true
+aws s3 cp /tmp/f360_full.tar.gz "$RESULTS_S3/results/" || true
 
 echo "== MFInstSeg re-measurement (9,375 parts, fixed recogniser) =="
 aws s3 cp "$RESULTS_S3/stage/mfinstseg_steps.tgz" /tmp/ && mkdir -p ~/data/mfsteps && \
     tar xzf /tmp/mfinstseg_steps.tgz -C ~/data/mfsteps && rm /tmp/mfinstseg_steps.tgz
 find ~/data/mfsteps -name "*.step" | sort > ~/mfinstseg_steps.txt
 wc -l ~/mfinstseg_steps.txt
-~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py \
-    --steps-list ~/mfinstseg_steps.txt --out ~/runs/mfinstseg --workers "$WORKERS_REC" --timeout 240
+recognize mfinstseg --steps-list ~/mfinstseg_steps.txt
 tar czf /tmp/mfinstseg_full.tar.gz -C ~/runs mfinstseg --exclude mfinstseg/steps \
-    --exclude mfinstseg/gt --exclude mfinstseg/gen
-aws s3 cp /tmp/mfinstseg_full.tar.gz "$RESULTS_S3/results/"
-aws s3 cp ~/runs/mfinstseg/records.jsonl "$RESULTS_S3/results/mfinstseg_records.jsonl"
+    --exclude mfinstseg/gt --exclude mfinstseg/gen || true
+aws s3 cp /tmp/mfinstseg_full.tar.gz "$RESULTS_S3/results/" || true
+aws s3 cp ~/runs/mfinstseg/records.jsonl "$RESULTS_S3/results/mfinstseg_records.jsonl" || true
 
 echo "== campaign complete =="
