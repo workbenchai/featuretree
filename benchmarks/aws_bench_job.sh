@@ -64,9 +64,20 @@ if has f360; then
     unzip -q /tmp/r101.zip -d ~/data/f360 && rm /tmp/r101.zip
 fi
 
+resume_from_partial () {  # stage-name: seed records from the last box's sync, minus timeouts,
+    local name="$1"       # so a relaunch re-runs only unfinished and timed-out parts
+    mkdir -p ~/runs/"$name"
+    if [ ! -s ~/runs/"$name"/records.jsonl ] && \
+       aws s3 cp "$RESULTS_S3/partial/${name}_records.jsonl" /tmp/"$name"_prev.jsonl --quiet 2>/dev/null; then
+        grep -v '"reason": "timeout after' /tmp/"$name"_prev.jsonl > ~/runs/"$name"/records.jsonl || true
+        echo "== $name resumes over $(wc -l < ~/runs/"$name"/records.jsonl) kept records =="
+    fi
+}
+
 recognize () {   # out-name, runner args...   never fatal: the runner is resumable, so a
     local name="$1"; shift                    # crash (OOM) gets ONE retry at half workers,
     echo "== recognize $name =="              # and a failed stage still uploads and moves on
+    resume_from_partial "$name"
     ~/ft-venv/bin/python ~/featuretree/benchmarks/cadbench_run.py "$@" \
         --out ~/runs/"$name" --workers "$WORKERS_REC" --timeout 240 || {
         echo "== $name runner died; resuming once at $((WORKERS_REC / 2)) workers =="
@@ -88,12 +99,7 @@ run_family () {  # name, shard-glob
 }
 
 if has benchE; then run_family benchE ~/data/cadbench/data/bench1A-*.parquet; fi
-if has benchEredo; then
-    echo "== benchE timeout redo: resume over the kept records =="
-    mkdir -p ~/runs/benchE
-    aws s3 cp "$RESULTS_S3/partial/benchE_records.jsonl" /tmp/benchE_prev.jsonl
-    grep -v '"reason": "timeout after' /tmp/benchE_prev.jsonl > ~/runs/benchE/records.jsonl || true
-    wc -l ~/runs/benchE/records.jsonl
+if has benchEredo; then   # legacy alias: plain benchE now resumes from the partial sync
     run_family benchE ~/data/cadbench/data/bench1A-*.parquet
 fi
 if has benchB; then run_family benchB ~/data/cadbench/data/bench0-*.parquet; fi
