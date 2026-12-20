@@ -10,6 +10,7 @@
 set -euo pipefail
 
 RESULTS_S3="${RESULTS_S3:?set RESULTS_S3, e.g. s3://bucket/prefix}"
+STAGE_S3="${STAGE_S3:-$RESULTS_S3/stage}"
 WORKERS_REC="${WORKERS_REC:-48}"      # 56 OOM-killed benchE at part 2,910 on 128 GB
 WORKERS_SCORE="${WORKERS_SCORE:-24}"
 
@@ -59,6 +60,9 @@ snapshot_download('DeCoDELab/CADBench', repo_type='dataset', local_dir='/home/ec
 EOF
 fi
 if has f360; then
+    # our own staged copy first (the public bucket failed silently once and the
+    # crash ended the campaign); fall back to the public URL
+    aws s3 cp "$STAGE_S3/f360_r101.zip" /tmp/r101.zip --quiet || \
     curl -sS -L -o /tmp/r101.zip \
       "https://fusion-360-gallery-dataset.s3.us-west-2.amazonaws.com/reconstruction/r1.0.1/r1.0.1.zip"
     unzip -q /tmp/r101.zip -d ~/data/f360 && rm /tmp/r101.zip
@@ -108,7 +112,7 @@ if has benchA; then run_family benchA ~/data/cadbench/data/bench1B-*.parquet; fi
 
 if has f360; then
 echo "== F360 test split =="
-~/ft-venv/bin/python - <<'EOF'
+~/ft-venv/bin/python - <<'EOF' || echo "== f360 split FAILED; skipping stage =="
 import json
 tt = json.load(open('/home/ec2-user/data/f360/r1.0.1/train_test.json'))
 root = '/home/ec2-user/data/f360/r1.0.1/reconstruction'
