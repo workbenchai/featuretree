@@ -137,6 +137,23 @@ def single(step_path, out_dir, name, tag=""):
 
     import b3d_emit
     import step_recognize
+
+    # Normalized-unit datasets (CADBench bench0/bench1B: parts ~2 units across) sit
+    # below the recognizer's millimetre-calibrated tolerances; recognise them scaled
+    # up and scale the emitted mesh back so downstream scoring sees original units.
+    sfac = 1.0
+    from build123d import import_step, export_step, scale as _b3d_scale
+    shp = import_step(step_path)
+    bb = shp.bounding_box()
+    diag = (bb.size.X ** 2 + bb.size.Y ** 2 + bb.size.Z ** 2) ** 0.5
+    if 0 < diag < 20.0:
+        sfac = 100.0 / diag
+        scaled = Path(out_dir) / "steps_scaled"
+        scaled.mkdir(parents=True, exist_ok=True)
+        step_path = str(scaled / f"{name}.step")
+        export_step(_b3d_scale(shp, sfac), step_path)
+    del shp
+
     spec, report = step_recognize.recognize(step_path, name=name)
     rec = {"verified": bool(report.get("verified")),
            "reason": report.get("reason", ""),
@@ -147,11 +164,13 @@ def single(step_path, out_dir, name, tag=""):
         vs, ts = part.tessellate(0.05, 0.1)
         gen = Path(out_dir) / "gen"
         gen.mkdir(parents=True, exist_ok=True)
-        trimesh.Trimesh(np.array([[v.X, v.Y, v.Z] for v in vs]), np.array(ts)).export(
+        trimesh.Trimesh(np.array([[v.X, v.Y, v.Z] for v in vs]) / sfac, np.array(ts)).export(
             gen / f"{name}.stl")
         with open(gen / f"{name}.ir.json", "w") as fh:
             json.dump(spec, fh)
         rec["emitted"] = True
+    if sfac != 1.0:
+        rec["scale"] = round(sfac, 3)
     print(tag + json.dumps(rec), flush=True)
 
 
