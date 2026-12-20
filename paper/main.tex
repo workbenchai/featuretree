@@ -42,7 +42,7 @@ Feature Trees from STEP Files and 3D Scans}}
 \author{Dan Newcome\\[2pt]
   \small Workbench\\
   \small\url{https://myworkbench.ai}}
-\date{December 2026 \,\textperiodcentered\, preprint v0.3.0-draft}
+\date{December 2026 \,\textperiodcentered\, preprint v0.4.0-draft}
 
 \begin{document}
 \maketitle
@@ -70,20 +70,29 @@ failed, correlating failures with the dataset's feature labels located a
 single weak feature class (blind steps), whose diagnosis --- recovery could
 remove material but never restore it --- yielded a symmetric residual-recovery
 pass that took the twenty worst such parts from 0/20 to 13/20 exactly
-rebuilt. On the CADBench extrude family~\citep{doris2026cadbench}, scored by
-the benchmark's own published code with failures counted as zero, the first
-1{,}000 parts reach a median aligned IoU of 0.995 against 0.859 for the best
-system in the benchmark's own evaluation, with the caveats stated (featuretree
-reads the shipped STEP where learned systems read meshes, and the extrude
-family is its home vocabulary). A case study on four structured-light scans of
+rebuilt. On CADBench~\citep{doris2026cadbench} we now run complete families of
+3{,}000 parts each: on the extrude family, 67.7\% of parts
+rebuild \emph{exactly} --- 0.0\% volume error and 100\% sampled IoU --- 78.1\%
+pass the full gate, and the remaining misses are dominated by an 18.7\%
+timeout rate at a 240-second budget, reported as timeouts rather than
+converted into guesses; under the benchmark's own published scorer with every
+failure counted as zero, the family's median aligned IoU is 0.981 against
+0.859 for the best system in the benchmark's own evaluation, with the caveats stated
+(featuretree reads the shipped STEP where learned systems read meshes, and the
+extrude family is its home vocabulary). A Fusion~360-derived family, run with
+no family-specific work, verifies 62.5\% of parts. A case study on four structured-light scans of
 real parts recovers a 104-feature turned part at 94.8\% overlap and a
 prismatic hub at 95.6\%, refuses the two parts outside its vocabulary naming
 the class each needs, and contrasts this with a frontier generative model that
 answers on all four --- plausibly in silhouette, with volumes 11--18$\times$
-actual on three. We further report two negative results about acceptance
-criteria: volume-and-extent comparison admits cancellation between over-cut
-and uncut material, and residual-based recovery silently produces nonsense
-when the candidate tree's frame is assumed rather than measured. We claim no
+actual on three. We further report three negative results: volume-and-extent
+comparison admits cancellation between over-cut and uncut material;
+residual-based recovery silently produces nonsense when the candidate tree's
+frame is assumed rather than measured; and absolute millimetre tolerances
+misread the two CADBench families that ship in normalized units roughly two
+units across --- a solid emitted on 99.3\% of parts, 1.3\% verified, zero
+incorrect trees accepted --- a mismatch the gate converted from silent
+corruption into a one-sided failure signature that identified the cause. We claim no
 methodological novelty; we claim a callable implementation, an evaluation with
 an explicit verdict for every part, and a measured account of where it fails.
 \end{abstract}
@@ -146,13 +155,16 @@ This paper is a response to that gap, not to a gap in the methods literature.
   (material the tree could never restore), and the resulting symmetric
   residual-recovery pass turned the twenty worst such parts from 0/20 to 13/20
   exactly rebuilt --- benchmark, attribution, root cause and fix in one loop.
-\item \textbf{Two negative results about acceptance and recovery
-  (\S\ref{sec:cancellation}, \S\ref{sec:framebug}).} Over-cut and uncut
-  material cancel inside a volume difference, which produced two false accepts
-  once a stronger recogniser offered more candidates; and residual-based
-  recovery silently produces nonsense --- up to cutting a part to nothing while
-  registering as progress --- when the emitted tree's frame is assumed instead
-  of measured. Both ship with the tests that remove them.
+\item \textbf{Three negative results about acceptance, recovery and
+  tolerances (\S\ref{sec:cancellation}, \S\ref{sec:framebug},
+  \S\ref{sec:scale}).} Over-cut and uncut material cancel inside a volume
+  difference, which produced two false accepts once a stronger recogniser
+  offered more candidates; residual-based recovery silently produces nonsense
+  --- up to cutting a part to nothing while registering as progress --- when
+  the emitted tree's frame is assumed instead of measured; and tolerances
+  denominated in absolute millimetres fail wholesale on benchmark families
+  that ship in normalized units, in a way the gate catches but the recogniser
+  cannot see. All three ship with the tests or fixes that remove them.
 \end{enumerate}
 
 \paragraph{What this paper does not claim.} It does not claim novelty for
@@ -276,9 +288,25 @@ since pads stack on the current top face and a dropped layer would lower
 everything above it; this too is reported.
 
 These candidates cut hundreds of sections, which is where the geometry kernel
-occasionally segfaults. Each runs in a fresh process, so a crash costs that
+occasionally segfaults. Each runs in an isolated process, so a crash costs that
 candidate rather than the part; forking the recogniser instead deadlocked on
-locks held by kernel threads at fork time.
+locks held by kernel threads at fork time. Isolation as a fresh interpreter
+per call, however, re-imports the CAD stack ($\sim$\SI{1}{\second}) at roughly
+ten isolated calls per part, and profiling showed that import tax --- not
+geometry --- was most of the clock. The shipped isolation preloads the stack
+once in a single-threaded \emph{forkserver} and forks each call from it in
+$\sim$\SI{10}{\milli\second}; because the server runs no kernel threads, no
+lock can be mid-held at fork time, which is exactly what made naive forking
+unsafe. Two further changes follow the same grain: shell and layered
+candidates are built only when no extrude or revolve candidate has already
+verified (a pure reordering --- the verifier still judges whatever is built),
+and the evaluation harness holds persistent worker processes that import once
+and recognise thousands of parts, with a crashed worker respawned and charged
+only its current part. Together these take median recognition on CADBench
+extrude parts from \SI{23.6}{\second} to \SI{8.8}{\second} on the same
+machine, with identical verdicts on the 30-part A/B except one: a part that
+had timed out at \SI{240}{\second} now finishes at \SI{235}{\second} and
+verifies exactly.
 
 \paragraph{Registration.} Recovery works in the part's own frame: the chosen
 axis is rotated onto $+Z$ and an extrude is built from $z=0$. The recogniser
@@ -585,27 +613,57 @@ parts now rebuild exactly.}
 
 CADBench~\citep{doris2026cadbench} evaluates CAD reconstruction with a shared
 geometric scorer and publishes per-family results for eleven systems, which
-makes it the one place a direct comparison exists. We ran \code{featuretree}
-on the first 1{,}000 parts of the \emph{extrude} family (ABC-derived parts
-built from sketch-and-extrude operations) and scored the output with the
-benchmark's own code, unmodified: alpha-wrapping, normalisation, inertial
-alignment, and failures --- including our refusals and timeouts --- scored as
-zero, exactly as the benchmark scores everyone else.
+makes it the one place a direct comparison exists. An earlier version of this
+paper reported the first 1{,}000 parts of one family; this version reports
+\emph{complete} families of 3{,}000 parts each, recognised on a 64-core
+machine, and scored with the benchmark's own code, unmodified:
+alpha-wrapping, normalisation, inertial alignment, and failures --- including
+our refusals and timeouts --- scored as zero, exactly as the benchmark scores
+everyone else. Four of the benchmark's families ship as STEP: the ABC-derived
+\emph{extrude} family, a Fusion~360-derived family, and two families that ship
+in normalized units, whose outcome is the negative result of \S\ref{sec:scale}.
+
+\paragraph{The extrude family, complete.} Of 3{,}000 parts, 67.7\% rebuild
+\emph{exactly} --- 0.0\% volume error and 100\% sampled IoU, not merely within
+tolerance --- and 78.1\% pass the full four-test gate. Among parts that
+complete within the 240-second budget, 96.1\% verify (the first-1{,}000 pilot
+had measured 96.2\%, so the pilot was representative). The dominant miss is
+the timeout itself: 18.7\% of the family exceeds the budget, uniformly across
+the family in shipped order (18--24\% in every 500-part slab), so the rate is
+a property of the part distribution rather than of any stretch of it. The
+timeouts are reproducible rather than incidental: the 1{,}002 parts that
+timed out in a first, degraded run were re-run alone on an unloaded machine,
+where 44\% completed to a verdict and the remaining 56\% burned the full
+budget again. Median recognition time over the family is \SI{117}{\second}
+per part; the verified parts carry a median of five features.
+
+\paragraph{A second family, run cold.} The Fusion~360-derived family was run
+with no family-specific work of any kind: 62.5\% of parts verify through the
+full gate, 20.9\% exactly, with 12.6\% timeouts at a median of
+\SI{32}{\second} per part. The wide gap between verified and exact --- most
+passes are within tolerance rather than to the last sampled point --- is
+consistent with edge blends and small features left as sub-tolerance residual
+(\S\ref{sec:limits}); per-part residual attribution on this family is queued.
 
 \begin{table}[htbp]
 \centering
-\caption{CADBench extrude family, aligned metrics, failures scored as zero.
-\code{featuretree} measured on the first 1{,}000 parts with the benchmark's
-published scorer; comparison systems as published
-by~\citet{doris2026cadbench} (their best configurations on clean input).
-featuretree's own stricter four-test gate passes 93.6\% of the same parts.}
+\caption{CADBench aligned metrics, failures scored as zero, \code{featuretree}
+measured on complete 3{,}000-part families with the benchmark's published
+scorer; comparison systems as published by~\citet{doris2026cadbench} (their
+best configurations on clean input, extrude family). A timeout emits nothing
+and scores zero on IoU and SIoU, which is why the medians sit below the
+near-perfect scores of the parts that verify (extrude mean aligned IoU is
+0.764: the timeouts bite the mean hardest); CD is over scored parts only.
+Valid-solid rate is where always answering is rewarded, and we do not lead
+it.}
 \label{tab:cadbench}
 \small
 \begin{tabular}{lcccc}
 \toprule
  & Median IoU $\uparrow$ & Median SIoU $\uparrow$ & Median CD $\downarrow$ & Valid-solid rate \\
 \midrule
-\code{featuretree} & \textbf{0.995} & \textbf{0.854} & \textbf{0.025} & 0.972 \\
+\code{featuretree}, extrude (3{,}000) & \textbf{0.981} & \textbf{0.818} & \textbf{0.025} & 0.794 \\
+\code{featuretree}, Fusion-derived (3{,}000) & 0.984 & 0.819 & 0.026 & 0.874 \\
 CADFit (agentic)   & 0.859 & 0.679 & 0.038 & \textbf{0.981} \\
 CAD-Recode / Cadrille (supervised) & 0.67--0.71 & $\sim$0.56 & $\sim$0.056 & 0.91--0.97 \\
 Best VLM, from images & 0.412 & {--} & {--} & {--} \\
@@ -613,27 +671,75 @@ Best VLM, from images & 0.412 & {--} & {--} & {--} \\
 \end{tabular}
 \end{table}
 
-\paragraph{Caveats, stated plainly.} Three asymmetries favour us and one does
+\paragraph{Caveats, stated plainly.} Two asymmetries favour us and one does
 not. \code{featuretree} reads the exact STEP the benchmark ships, where the
 learned systems read tessellated meshes --- a richer input, and the comparison
 must be read with that in mind (the benchmark's mesh track, through the scan
 path of \S\ref{sec:scanpath}, is future work). The extrude family is our home
-vocabulary; the benchmark's revolve/fillet/sweep and organic families would
-score us far lower, and a complete entry must report every family, refusals
-and all. This is 1{,}000 of the family's 3{,}000 parts, in shipped order. On
-the other side, valid-solid rate is the one metric where always answering is
-rewarded: our misses are refusals that emit nothing and score zero, where a
+vocabulary; the normalized families of \S\ref{sec:scale} and the benchmark's
+organic family would score us far lower, and a complete entry must report
+every family, refusals and all. On the other side, valid-solid rate and the
+failures-as-zero medians are where always answering is rewarded: our misses
+are refusals and timeouts that emit nothing and score zero, where a
 generative system emits \emph{something} --- the benchmark's protocol scores
 the refusal and the confident wrong answer identically, and
-\S\ref{sec:scans} shows what the difference looks like on real parts.
+\S\ref{sec:scans} shows what the difference looks like on real parts. One
+provenance note: the extrude-family records span two adjacent builds of the
+harness --- an overnight run was invalidated when a timeout that killed only
+its direct child left forked grandchildren computing forever, 48 of which
+degraded every subsequent part, so the affected parts were re-run on a fixed
+build; the recognition logic is identical in both, and timeouts now kill the
+process group. The other families are single-build.
 
 \paragraph{Fusion 360 Gallery, preliminary.} On the reconstruction benchmark
-of \citet{TODO-willis-fusion}, whose published agent reaches 67.5\% exact
-reconstruction with up to 100 search attempts per design, \code{featuretree}
-runs one-shot: on a three-design smoke sample, two reconstruct exactly (0.0\%
-volume error, 100\% IoU) and the third misses at 2.41\% volume. Three designs
-establish feasibility, nothing more; the 1{,}725-design test split is queued
-and will be reported as measured, whatever it says.
+of \citet{TODO-willis-fusion} itself --- whose published agent reaches 67.5\%
+exact reconstruction with up to 100 search attempts per design ---
+\code{featuretree} runs one-shot: on a three-design smoke sample, two
+reconstruct exactly (0.0\% volume error, 100\% IoU) and the third misses at
+2.41\% volume. Three designs establish feasibility, nothing more; the
+1{,}725-design test split is queued and will be reported as measured,
+whatever it says. (CADBench's Fusion-derived family above draws on the same
+source, so the 62.5\% there is the better current estimate of behaviour on
+this distribution.)
+
+\subsection{A third negative result: absolute tolerances meet normalized geometry}
+\label{sec:scale}
+
+Two of the four STEP families --- one DeepCAD-derived, one ABC-derived ---
+ship \emph{normalized}: measured over their shards, bounding-box diagonals run
+2.0--3.5 units, so a typical wall is a few hundredths of a unit thick.
+\code{featuretree}'s tolerances are denominated in absolute millimetres ---
+\SI{0.05}{\milli\metre} to merge section layers, \SI{0.05}{\milli\metre} to
+fit arcs, \SI{0.05}{\milli\metre} on extents --- chosen for parts tens to
+hundreds of millimetres across. On a two-unit part those constants are the
+size of the features, and the recogniser read every thin wall as merged and
+every small profile as noise to be absorbed.
+
+The result, over the DeepCAD-derived family's 3{,}000 parts: a solid was
+emitted for 99.3\%, and 1.3\% verified. \textbf{The gate held} --- not one
+wrong tree was accepted --- and the failure signature did the diagnosis. The
+median volume error was $+51\%$; 1{,}315 of 2{,}980 measured parts sat at
+\emph{exactly} $+100\%$; and not a single part came back under-volume. A
+geometric failure distributes both ways; a one-sided wall at a round number is
+systematic. The rebuilds were uniformly \emph{bigger} than their inputs
+because sub-tolerance features --- which at this scale is most features ---
+were absorbed into their surrounding material rather than cut.
+
+The fix costs one measurement: if the input's bounding-box diagonal is under
+\SI{20}{\milli\metre}, the solid is scaled to a \SI{100}{\milli\metre}
+diagonal, recognised there, and the emitted geometry scaled back, with the
+factor recorded in the part's record. The three sampled failures re-run under
+it (scale factors 51--132$\times$) all verify exactly, and real-scale parts
+are untouched by construction. The full re-run of both normalized families is
+pending, and we report them here as \emph{invalid under the shipped
+tolerances} rather than as scores.
+
+Two lessons transfer. A benchmark family can be out-of-distribution in
+\emph{units}, not geometry --- nothing in these parts' shapes is outside the
+vocabulary --- and a system whose tolerances carry dimensions should measure
+input scale rather than assume it. And the diagnosis was only possible because
+every part reports which gate it failed and by how much: a system reporting
+only a success rate would have shown 1.3\% and no reason.
 
 \section{Case study: four structured-light scans, against a model that always answers}
 \label{sec:scans}
@@ -912,21 +1018,27 @@ the truth itself: a designer may dimension two holes of one pattern separately.
 \item \textbf{Code versions differ across tables.} The NIST and intent numbers
   are from the archived v0.2.0-era recogniser; the MFInstSeg corpus numbers
   predate the symmetric-recovery fix (whose effect is so far measured only on
-  the twenty-part diagnosis set); the CADBench and scan numbers are from the
-  current development head. A single-version re-measurement of everything is
-  the first item of future work, and no number here should be read as from one
-  build.
+  the twenty-part diagnosis set); the CADBench family numbers are from one
+  pinned build (the extrude family spans two adjacent builds of the
+  \emph{harness}, recognition logic identical --- \S\ref{sec:cadbench}); the
+  scan numbers are from the development head. A single-build re-measurement of
+  everything remains the first item of future work.
 \item \textbf{Input modality favours us on CADBench.} We read the exact STEP;
   the compared systems read meshes. The claim that survives this caveat is
   narrower than the table: given the B-rep, a training-free verifier-gated
   recogniser outperforms learned mesh-input systems on their own scorer's
   geometry metrics, on the family its vocabulary covers.
-\item \textbf{One benchmark family, partially.} CADBench results cover 1{,}000
-  of 3{,}000 extrude-family parts and none of the five other families; the
-  Fusion 360 Gallery result is a three-design smoke sample. Both complete runs
-  are queued, and the per-family results --- including the organic family,
-  where this recogniser will mostly refuse --- will be reported whatever they
-  show.
+\item \textbf{Two of six CADBench families are complete.} The extrude and
+  Fusion-derived families are reported in full; the two normalized families
+  await their re-run at measured scale (\S\ref{sec:scale}); the mesh-only
+  families (MCB- and Objaverse-derived), where this recogniser will mostly
+  refuse, are untouched, as is the benchmark's mesh input track. The Fusion
+  360 Gallery result proper is still a three-design smoke sample. All are
+  queued and will be reported whatever they show.
+\item \textbf{The timeout budget is a parameter we have not explored.} 18.7\%
+  of the extrude family exceeds 240 seconds, and those parts score zero. We
+  do not yet know what fraction verifies at 600 or 1200 seconds, nor what the
+  hard tail is computing; both measurements are cheap and queued.
 \item \textbf{Complexity decay is unsolved.} Exact recovery on MFInstSeg falls
   to 9.2\% on parts with eight or more labelled features; the gate holds (the
   misses are reported, not mis-accepted), but the vocabulary and carving
@@ -957,9 +1069,15 @@ the truth itself: a designer may dimension two holes of one pattern separately.
 \item \textbf{One stack per part.} A layered tree is a stack along one axis;
   features along a second axis (CTC-02's side bosses) are approximated as layer
   outlines rather than recognised on their own axis.
-\item \textbf{Recognition is slow on large parts.} Median \SI{152}{\second} per
-  part, \SI{562}{\second} for CTC-02, dominated by exact section cuts and the
-  sampled IoU of each near candidate.
+\item \textbf{Recognition remains slow on complex parts.} The isolation and
+  scheduling work of \S\ref{sec:system} took the \emph{median} CADBench
+  extrude part from \SI{23.6}{\second} to \SI{8.8}{\second}, but the tail is
+  genuine geometry: multi-pass recovery and heavily sectioned parts still run
+  minutes (CTC-02: \SI{562}{\second} on the older build), and the 18.7\%
+  timeout rate above is the tail's cost at campaign scale. Recognition time
+  barely grows with feature count on parts that fit the vocabulary --- the
+  former bill was fixed process overhead, paid per part --- so the remaining
+  cost is concentrated where recovery iterates.
 \item \textbf{Tolerances are uncalibrated.} $\epsilon$ was chosen to separate
   observed successes from observed failures on the parts tested. It is not
   derived from a manufacturing tolerance model.
@@ -983,12 +1101,14 @@ scale --- on 9{,}375 labelled parts, a quarter rebuilt exactly, 98\% within
 contract extended to scanned input recovers real parts or refuses them by
 named class, where a generative baseline answers always and is dimensionally
 wrong by an order of magnitude on three parts of four; and that on the one
-benchmark where eleven systems were scored by a third party's code, the
-verifier-gated recogniser leads every geometry metric on its home family,
-with the input-modality caveat stated. We have also measured two real
-weaknesses in our own machinery --- cancellation inside a volume criterion,
-and recovery against an assumed frame --- both found because the pipeline
-reports its failures instead of smoothing them, and both now gated. The
+benchmark where eleven systems were scored by a third party's code, two
+complete 3{,}000-part families now stand measured --- two-thirds of the home
+family rebuilt exactly, every miss a named timeout or refusal rather than a
+guess --- with the input-modality caveat stated. We have also measured three
+real weaknesses in our own machinery --- cancellation inside a volume
+criterion, recovery against an assumed frame, and absolute tolerances misread
+against normalized units --- each found because the pipeline reports its
+failures instead of smoothing them, and each now gated or fixed. The
 failure-attribution loop that turned a benchmark number into a diagnosis, a
 diagnosis into a vocabulary word, and the word into 13/20 exact rebuilds on
 the parts that motivated it is, we think, the report's most transferable
